@@ -7,12 +7,12 @@ Production-oriented installer for the static MUSL build of [shadowsocks-rust](ht
 Run as root:
 
 ```sh
-./ss-rust.sh                 # random port (20000-60000), aes-256-gcm
-./ss-rust.sh 443              # chosen port, default method
+./ss-rust.sh                 # interactive: prompts for port and method (enter = random port / aes-256-gcm)
+./ss-rust.sh 443              # chosen port, default method (non-interactive)
 ./ss-rust.sh 8443 chacha20-ietf-poly1305
 ```
 
-With no arguments, an existing installation presents an install/uninstall/update/view-config menu. Supplying arguments always performs a non-interactive install. The installer validates ports and methods, downloads the latest release (falling back to v1.25.0), verifies SHA-256, configures systemd and common firewalls, and checks that the listener is active.
+With no arguments the installer is interactive: it prints the supported method list (answer by number or full name) and asks for a port and method, defaulting to a random port and aes-256-gcm when you just press enter. An existing installation instead presents an install/uninstall/update/view-config menu. Supplying arguments always performs a non-interactive install. The installer validates ports and methods, downloads the latest release (falling back to v1.25.0), verifies SHA-256, configures systemd and common firewalls, and checks that the listener is active.
 
 Supported methods:
 
