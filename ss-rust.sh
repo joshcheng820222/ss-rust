@@ -4,7 +4,7 @@
 # so it works on any Debian/Ubuntu regardless of glibc (fixes "GLIBC_2.38 not found").
 set -euo pipefail
 
-SH_VER="1.1.0"
+SH_VER="1.1.1"
 SELF_URL="https://raw.githubusercontent.com/joshcheng820222/ss-rust/master/ss-rust.sh"
 BIN=/usr/local/bin/ss-rust
 CFGDIR=/etc/ss-rust
@@ -62,12 +62,11 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-LimitNOFILE=32767
+LimitNOFILE=51200
 Type=simple
 User=root
 Restart=on-failure
 RestartSec=5s
-ExecStartPre=/bin/sh -c 'ulimit -n 51200'
 ExecStart=/usr/local/bin/ss-rust -c /etc/ss-rust/config.json
 
 [Install]
