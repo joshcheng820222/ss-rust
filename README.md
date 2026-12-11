@@ -1,4 +1,4 @@
-# ss-rust.sh (v2.1.0 Multi-Protocol Installer)
+# ss-rust.sh (v2.1.1 Multi-Protocol Installer)
 
 Production-oriented one-click installer and lifecycle manager for **5 isolated, coexisting proxy & VPN protocols** on Debian and Ubuntu (`x86_64` / `aarch64`), powered by musl / static binaries that work regardless of host `glibc` version (avoiding `GLIBC_2.38 not found` errors on Debian 12 and older systems).
 
@@ -20,7 +20,7 @@ Production-oriented one-click installer and lifecycle manager for **5 isolated, 
 - **Port Conflict Prevention**: Enforces port checks across all 5 managed configs AND active host TCP/UDP listeners (`ss`/`netstat`). Reconfiguring a protocol allows keeping its own currently assigned port while rejecting ports in use by other protocols or external processes.
 - **Automatic IPv6 Fallback**: Inspects `/proc/net/if_inet6`; on IPv4-only hosts, dual-stack listen addresses automatically fall back from `::` (or `0.0.0.0:<port>,[::]:<port>` / `::0:<port>`) to `0.0.0.0` (and WireGuard disables `fd42:66:66::/64` tunnel addressing) so services never fail to bind.
 - **Natural Server Tagging**: Generated URIs, Surge proxy lines, Clash YAML, and sing-box JSON snippets label nodes using the host's sanitized hostname (`uname -n`) instead of a hardcoded tag.
-- **Firewall & Verification**: Automatically opens required TCP/UDP ports in active `ufw` or `firewalld` and verifies systemd startup and socket binding (UDP check for WireGuard, TCP/UDP check for other protocols).
+- **Firewall & Verification**: Automatically opens required TCP/UDP ports in active `ufw` or `firewalld` and verifies systemd startup (single clean `enable` + `restart`) and socket binding (UDP listener check via `ss`/`netstat` with kernel `wg show` fallback for WireGuard, TCP/UDP check for other protocols).
 
 ---
 

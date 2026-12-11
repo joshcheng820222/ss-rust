@@ -3,7 +3,7 @@
 # 基于 musl / 静态编译二进制，兼容各类 Debian / Ubuntu 发行版，无需高版本 glibc。
 set -euo pipefail
 
-SH_VER="2.1.0"
+SH_VER="2.1.1"
 SELF_URL="https://raw.githubusercontent.com/joshcheng820222/ss-rust/master/ss-rust.sh"
 
 # ---------- 可通过环境变量覆盖，便于沙箱化自动化测试 ----------
@@ -499,7 +499,7 @@ port_in_use_by_system() {
 port_in_use_udp() {
   local port=$1 addr addrs=''
   if command -v ss >/dev/null 2>&1; then
-    addrs=$(ss -H -uln 2>/dev/null | awk '{print $5}' || true)
+    addrs=$(ss -H -uln 2>/dev/null | awk '{print $4}' || true)
   elif command -v netstat >/dev/null 2>&1; then
     addrs=$(netstat -uln 2>/dev/null | awk 'NR>2 {print $4}' || true)
   fi
@@ -508,6 +508,21 @@ port_in_use_udp() {
       return 0
     fi
   done
+  return 1
+}
+
+wg_port_listening() {
+  local port=$1
+  if port_in_use_udp "$port"; then
+    return 0
+  fi
+  if [[ $(wg_installed_backend) == "kernel" ]] && command -v wg >/dev/null 2>&1; then
+    local wg_lp
+    wg_lp=$(wg show "$WG_IFACE" listen-port 2>/dev/null | tr -d ' \r\n' || true)
+    if [[ -n $wg_lp && $wg_lp == "$port" ]]; then
+      return 0
+    fi
+  fi
   return 1
 }
 
@@ -703,12 +718,12 @@ systemd_apply_and_verify() {
   fi
   unit=$(unit_name_for "$proto")
   systemctl daemon-reload
-  systemctl enable --now "$unit" >/dev/null 2>&1 || systemctl enable "$unit" >/dev/null 2>&1 || true
+  systemctl enable "$unit" >/dev/null 2>&1 || true
   systemctl restart "$unit"
   for ((i = 0; i < 10; i++)); do
     listen_ok=0
     if [[ $proto == "wg" ]]; then
-      port_in_use_udp "$port" && listen_ok=1
+      wg_port_listening "$port" && listen_ok=1
     else
       port_in_use_by_system "$port" && listen_ok=1
     fi
@@ -2368,7 +2383,7 @@ view_status() {
       if [[ $SKIP_SYSTEMD != "1" && -n $port ]]; then
         listen_ok=0
         if [[ $p == "wg" ]]; then
-          port_in_use_udp "$port" && listen_ok=1
+          wg_port_listening "$port" && listen_ok=1
         else
           port_in_use_by_system "$port" && listen_ok=1
         fi
