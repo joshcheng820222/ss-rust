@@ -1,24 +1,26 @@
-# ss-rust.sh (v2.0.0 Multi-Protocol Installer)
+# ss-rust.sh (v2.1.0 Multi-Protocol Installer)
 
-Production-oriented one-click installer and lifecycle manager for **4 isolated, coexisting proxy protocols** on Debian and Ubuntu (`x86_64` / `aarch64`), powered by musl / static binaries that work regardless of host `glibc` version (avoiding `GLIBC_2.38 not found` errors on Debian 12 and older systems).
+Production-oriented one-click installer and lifecycle manager for **5 isolated, coexisting proxy & VPN protocols** on Debian and Ubuntu (`x86_64` / `aarch64`), powered by musl / static binaries that work regardless of host `glibc` version (avoiding `GLIBC_2.38 not found` errors on Debian 12 and older systems).
 
 ## Supported Protocols
 
 | Protocol | Engine / Binary | Systemd Unit | Config Path(s) | Default Port |
 | --- | --- | --- | --- | --- |
-| **Shadowsocks / SS2022** | `shadowsocks-rust` (`ssservice` / `ssserver`) | `ss-rust.service` | `/etc/ss-rust/config.json` | `2525` |
-| **SOCKS5 (Mandatory Auth)** | `shadowsocks-rust` (`sslocal`, RFC 1929) | `ss-rust-socks.service` | `/etc/ss-rust/socks.json`, `/etc/ss-rust/socks-auth.json` | `10808` |
-| **Snell (v6 / v5)** | Official `snell-server` (`v6.0.0` default, `v5.0.1` optional) | `ss-rust-snell.service` | `/etc/ss-rust/snell.conf`, `/etc/ss-rust/snell.meta` | `6160` |
-| **AnyTLS** | Static `sing-box` installed as `ss-rust-anytls` | `ss-rust-anytls.service` | `/etc/ss-rust/anytls.json`, `anytls.crt`, `anytls.key`, `anytls.meta` | `8443` |
+| **Shadowsocks / SS2022** | `shadowsocks-rust` (`ssservice` / `ssserver`) | `ss-rust.service` | `/etc/ss-rust/config.json` | `2525` (TCP/UDP) |
+| **SOCKS5 (Mandatory Auth)** | `shadowsocks-rust` (`sslocal`, RFC 1929) | `ss-rust-socks.service` | `/etc/ss-rust/socks.json`, `/etc/ss-rust/socks-auth.json` | `10808` (TCP/UDP) |
+| **Snell (v6 / v5)** | Official `snell-server` (`v6.0.0` default, `v5.0.1` optional) | `ss-rust-snell.service` | `/etc/ss-rust/snell.conf`, `/etc/ss-rust/snell.meta` | `6160` (TCP/UDP) |
+| **AnyTLS** | Static `sing-box` installed as `ss-rust-anytls` | `ss-rust-anytls.service` | `/etc/ss-rust/anytls.json`, `anytls.crt`, `anytls.key`, `anytls.meta` | `8443` (TCP) |
+| **WireGuard (Multi-Peer)** | Dual-engine: Linux kernel `wg-quick` (`wg-ssrust`, preferred) + static `sing-box` (`ss-rust-anytls`, automatic fallback) | `wg-quick@wg-ssrust.service` *(kernel)* / `ss-rust-wg.service` *(userspace)* | `/etc/wireguard/wg-ssrust.conf` *(kernel)* or `/etc/ss-rust/wg/wg-singbox.json` *(userspace)*, `/etc/ss-rust/wg/{server.meta,peers/*.meta,clients/*.conf}` | `51820` (UDP, MTU `1280`) |
 
 ## Key Design Highlights
 
-- **4 Isolated Coexisting Services**: Deploy any single protocol, any subset, or all 4 side-by-side without disrupting one another. Each protocol has its own config file and systemd unit.
-- **Least-Privilege Permissions**: `/etc/ss-rust` is created with `0700` permissions and every config, credential, key, and metadata file is written with `0600`.
-- **Port Conflict Prevention**: Enforces port checks across all 4 managed configs AND active host TCP/UDP listeners (`ss`/`netstat`). Reconfiguring a protocol allows keeping its own currently assigned port while rejecting ports in use by other protocols or external processes.
-- **Automatic IPv6 Fallback**: Inspects `/proc/net/if_inet6`; on IPv4-only hosts, dual-stack listen addresses automatically fall back from `::` (or `0.0.0.0:<port>,[::]:<port>` / `::0:<port>`) to `0.0.0.0` so services never fail to bind.
+- **5 Isolated Coexisting Services**: Deploy any single protocol, any subset, or all 5 side-by-side without disrupting one another. Each protocol has its own config file(s) and systemd unit.
+- **Dual-Engine WireGuard**: Probes native Linux kernel WireGuard + `iptables` NAT first (dedicated `wg-ssrust` interface, never colliding with `wg0`), and automatically falls back to userspace WireGuard via the static `sing-box` (`ss-rust-anytls`) binary when kernel modules or NAT tables are unavailable (e.g. restricted containers/VPS).
+- **Least-Privilege Permissions**: `/etc/ss-rust`, `/etc/ss-rust/wg`, `/etc/ss-rust/wg/peers`, `/etc/ss-rust/wg/clients`, and `/etc/wireguard` (when created by the script) use `0700` permissions, and every config, credential, key, metadata, and generated client `.conf` file is written with `0600`.
+- **Port Conflict Prevention**: Enforces port checks across all 5 managed configs AND active host TCP/UDP listeners (`ss`/`netstat`). Reconfiguring a protocol allows keeping its own currently assigned port while rejecting ports in use by other protocols or external processes.
+- **Automatic IPv6 Fallback**: Inspects `/proc/net/if_inet6`; on IPv4-only hosts, dual-stack listen addresses automatically fall back from `::` (or `0.0.0.0:<port>,[::]:<port>` / `::0:<port>`) to `0.0.0.0` (and WireGuard disables `fd42:66:66::/64` tunnel addressing) so services never fail to bind.
 - **Natural Server Tagging**: Generated URIs, Surge proxy lines, Clash YAML, and sing-box JSON snippets label nodes using the host's sanitized hostname (`uname -n`) instead of a hardcoded tag.
-- **Firewall & Verification**: Automatically opens TCP/UDP ports in active `ufw` or `firewalld` and verifies systemd startup and socket binding.
+- **Firewall & Verification**: Automatically opens required TCP/UDP ports in active `ufw` or `firewalld` and verifies systemd startup and socket binding (UDP check for WireGuard, TCP/UDP check for other protocols).
 
 ---
 
@@ -34,13 +36,14 @@ chmod +x ss-rust.sh
 ```
 
 Interactive capabilities:
-- Live status banner showing install/running state, port, and cipher/version/SNI for all 4 protocols
-- Install any single protocol (`1`-`4`) or all 4 at once (`5`)
-- Update binaries for installed protocols without losing configuration (`6`)
-- Uninstall individually or all at once (`7`)
-- Start / stop / restart individually or all at once (`8`-`10`)
-- Modify port, credentials, cipher, TFO, Snell version (`v5`/`v6`), or AnyTLS SNI/TLS cert mode (`11`)
-- View full configuration & client share outputs (`12`) and active listener status (`13`)
+- Live status banner showing install/running state, port, and cipher/version/SNI/backend & peer count for all 5 protocols
+- Install any single protocol (`1`-`5`) or all 5 at once (`6`) — WireGuard wizard prompts for UDP port (default `51820`) and initial peer name (default `peer1`), and uses `MTU = 1280` automatically without prompting
+- Update binaries for installed protocols without losing configuration (`7`)
+- Uninstall individually or all at once (`8`)
+- Start / stop / restart individually or all at once (`9`-`11`)
+- Modify port, credentials, cipher, TFO, Snell version (`v5`/`v6`), AnyTLS SNI/TLS cert mode, or WireGuard port / MTU (`1280`-`1500`) & peer management (`12`)
+- View full configuration & client share outputs (`13`) and active listener status (`14`)
+- Dedicated WireGuard multi-peer submenu (`15`): add peer, list peers & view `.conf`/QR code, revoke/delete peer, change port, change MTU
 
 ### Non-Interactive One-Click CLI
 
@@ -68,10 +71,21 @@ Interactive capabilities:
 ./ss-rust.sh anytls
 ./ss-rust.sh anytls 8443 MyAnyTLSPass123 www.microsoft.com
 
+# WireGuard (default UDP port 51820, initial peer "peer1", MTU 1280):
+# ./ss-rust.sh wg [port] [peer_name] [mtu]
+./ss-rust.sh wg
+./ss-rust.sh wg 51820 laptop 1280
+
+# WireGuard multi-peer management
+./ss-rust.sh wg-add            # auto-names peer2, peer3, ... and prints all 4 client formats
+./ss-rust.sh wg-add iphone     # adds named peer "iphone"
+./ss-rust.sh wg-list           # table of all peers (IPv4, IPv6, PublicKey, .conf path)
+./ss-rust.sh wg-del iphone     # revokes peer (cannot delete the last remaining peer)
+
 # Inspect & manage
-./ss-rust.sh view [ss|socks|snell|anytls|all]
+./ss-rust.sh view [ss|socks|snell|anytls|wg|all] [peer_name]
 ./ss-rust.sh status
-./ss-rust.sh uninstall [ss|socks|snell|anytls|all]
+./ss-rust.sh uninstall [ss|socks|snell|anytls|wg|all]
 ./ss-rust.sh --help
 ```
 
@@ -116,6 +130,23 @@ Interactive capabilities:
 - Validates every generated `/etc/ss-rust/anytls.json` with `ss-rust-anytls check -c` before starting systemd.
 - **Outputs**: `anytls://` share URIs, Surge line with `server-cert-fingerprint-sha256=<fp>` (MITM-safe pinning for self-signed certs), Surge `skip-cert-verify` fallback line, Clash (Mihomo) YAML snippet, and `sing-box` outbound JSON snippet.
 
+### 5. WireGuard (Dual-Engine + Multi-Peer)
+
+- **Backend auto-probing & fallback (`SS_RUST_WG_BACKEND=auto|kernel|userspace`)**:
+  - **Kernel backend (preferred)**: Ensures `wireguard-tools`, `iptables`, and best-effort `qrencode` are installed, probes `modprobe wireguard`, creating/deleting a temporary `ssrustwgprobe0` interface, and `iptables -t nat -L -n`. Uses dedicated interface `wg-ssrust` (`/etc/wireguard/wg-ssrust.conf`, `0600`) managed by `wg-quick@wg-ssrust.service`, writes `/etc/sysctl.d/99-ss-rust-wg.conf` (`net.ipv4.ip_forward=1`, plus `net.ipv6.conf.all.forwarding=1` when IPv6 is present), and sets `PostUp`/`PostDown` `iptables`/`ip6tables` NAT masquerading, forwarding, conntrack, and TCP MSS clamping rules.
+  - **Userspace backend (automatic fallback)**: Reuses the static `sing-box` binary at `/usr/local/bin/ss-rust-anytls` with the `sing-box` `v1.11+` `endpoints` WireGuard schema (`/etc/ss-rust/wg/wg-singbox.json`, validated via `ss-rust-anytls check -c`) and runs under `ss-rust-wg.service`.
+- **Multi-peer IP allocation & live reload**:
+  - Server tunnel address: `10.66.66.1/24` (plus `fd42:66:66::1/64` when IPv6 is enabled).
+  - Each peer receives the lowest unused host octet in `2..254` (`10.66.66.2/32`, `10.66.66.3/32`, ... and `fd42:66:66::2/128`, ...), its own Curve25519 keypair, and a unique 32-byte `PresharedKey`.
+  - Adding/revoking peers reloads active kernel tunnels live via `wg syncconf wg-ssrust` (`wg-quick strip`) without dropping existing tunnels (falling back to service restart if needed).
+  - Default `MTU = 1280` (automatically applied during install without prompting; editable in `1280-1500` via menu or 3rd CLI arg). Port and MTU updates automatically regenerate both server config and all existing `clients/*.conf` files.
+  - Prevents duplicate peer names and refuses deleting the last remaining peer (use `uninstall wg` or add another peer first).
+- **Outputs (4 client formats per peer)**:
+  1. Standard WireGuard `.conf` (`/etc/ss-rust/wg/clients/<peer>.conf`, `0600`) + terminal QR code via `qrencode -t ansiutf8` when installed.
+  2. Surge `[Proxy]` + `[WireGuard <section>]` block (`private-key`, `self-ip`, optional `self-ip-v6`, `dns-server`, `mtu`, `peer = (public-key = ..., preshared-key = ..., allowed-ips = ..., endpoint = ..., keepalive = 25)`).
+  3. Clash (Mihomo) YAML (`type: wireguard`, `pre-shared-key`, `remote-dns-resolve: true`, `udp: true`).
+  4. Sing-box `endpoints` JSON (`v1.11+`, `"type": "wireguard"`, `"pre_shared_key"`, `"persistent_keepalive_interval": 25`).
+
 ---
 
 ## Installed Files & Permissions
@@ -126,13 +157,18 @@ Interactive capabilities:
   - `/etc/ss-rust/socks-auth.json` (`0600`) — SOCKS5 RFC 1929 users
   - `/etc/ss-rust/snell.conf` & `/etc/ss-rust/snell.meta` (`0600`) — Snell config & version metadata
   - `/etc/ss-rust/anytls.json`, `/etc/ss-rust/anytls.crt`, `/etc/ss-rust/anytls.key`, `/etc/ss-rust/anytls.meta` (`0600`) — AnyTLS config, TLS cert/key, & mode metadata
+  - `/etc/ss-rust/wg/`, `/etc/ss-rust/wg/peers/`, `/etc/ss-rust/wg/clients/` (`0700`) — WireGuard state directory
+    - `server.meta`, `wg-singbox.json`, `peers/<peer>.meta`, `clients/<peer>.conf` (`0600`)
+- **Kernel WireGuard config & sysctl** *(kernel backend only)*:
+  - `/etc/wireguard/wg-ssrust.conf` (`0600`, inside `0700` dir when created by `ss-rust.sh`)
+  - `/etc/sysctl.d/99-ss-rust-wg.conf` (`0644`)
 - **Binaries**: `/usr/local/bin/` (`0755`)
   - `ssservice` + symlinks `ss-rust`, `ssserver`, `sslocal`
   - `ss-rust.glibc-bak` (preserved backup if a legacy non-symlink `ss-rust` existed)
   - `snell-server`
-  - `ss-rust-anytls`
+  - `ss-rust-anytls` *(shared by AnyTLS and userspace WireGuard)*
 - **Systemd units**: `/etc/systemd/system/`
-  - `ss-rust.service`, `ss-rust-socks.service`, `ss-rust-snell.service`, `ss-rust-anytls.service`
+  - `ss-rust.service`, `ss-rust-socks.service`, `ss-rust-snell.service`, `ss-rust-anytls.service`, `ss-rust-wg.service` *(userspace WireGuard)*, and `wg-quick@wg-ssrust.service` *(kernel WireGuard)*
 
 ---
 
@@ -149,21 +185,26 @@ For automated testing without modifying live host state:
 | `SS_RUST_SKIP_FIREWALL` | `0` | Set `1` to skip `ufw` / `firewall-cmd` rules |
 | `SS_RUST_PUBLIC_IPV4` | *(auto-detected)* | Override public IPv4 in generated share output |
 | `SS_RUST_PUBLIC_IPV6` | *(auto-detected)* | Override public IPv6 in generated share output |
+| `SS_RUST_WG_BACKEND` | `auto` | Force WireGuard backend (`auto`, `kernel`, or `userspace`) |
+| `SS_RUST_WG_SYSCONFDIR` | `/etc/wireguard` | Override kernel WireGuard config directory (`wg-ssrust.conf`) |
 
 ---
 
 ## Uninstall
 
-Remove an individual protocol cleanly (shared `ssservice` binary is only removed once both `ss` and `socks` are uninstalled):
+Remove an individual protocol cleanly:
+- Shared `ssservice` binary is only removed once both `ss` and `socks` are uninstalled.
+- Shared `ss-rust-anytls` binary is only removed once neither `anytls` nor userspace `wg` remains installed.
 
 ```sh
 ./ss-rust.sh uninstall ss
 ./ss-rust.sh uninstall socks
 ./ss-rust.sh uninstall snell
 ./ss-rust.sh uninstall anytls
+./ss-rust.sh uninstall wg
 ```
 
-Or remove all 4 protocols, binaries, systemd units, and `/etc/ss-rust`:
+Or remove all 5 protocols, binaries, systemd units, `/etc/wireguard/wg-ssrust.conf`, `/etc/sysctl.d/99-ss-rust-wg.conf`, and `/etc/ss-rust`:
 
 ```sh
 ./ss-rust.sh uninstall all
