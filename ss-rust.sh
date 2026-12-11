@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# ss-rust.sh - 多协议代理一键管理脚本 (Shadowsocks/SS2022, SOCKS5, Snell v6/v5, AnyTLS)
+# ss-rust.sh - 多协议代理一键管理脚本 (Shadowsocks/SS2022, SOCKS5, Snell v6/v5, AnyTLS, WireGuard)
 # 基于 musl / 静态编译二进制，兼容各类 Debian / Ubuntu 发行版，无需高版本 glibc。
 set -euo pipefail
 
-SH_VER="2.0.0"
+SH_VER="2.1.0"
 SELF_URL="https://raw.githubusercontent.com/joshcheng820222/ss-rust/master/ss-rust.sh"
 
 # ---------- 可通过环境变量覆盖，便于沙箱化自动化测试 ----------
@@ -14,6 +14,8 @@ SKIP_SYSTEMD="${SS_RUST_SKIP_SYSTEMD:-0}"
 SKIP_FIREWALL="${SS_RUST_SKIP_FIREWALL:-0}"
 PUBLIC_IPV4_OVERRIDE="${SS_RUST_PUBLIC_IPV4:-}"
 PUBLIC_IPV6_OVERRIDE="${SS_RUST_PUBLIC_IPV6:-}"
+WG_BACKEND_PREF="${SS_RUST_WG_BACKEND:-auto}"
+WG_SYSCONFDIR="${SS_RUST_WG_SYSCONFDIR:-/etc/wireguard}"
 
 # ---------- 各协议独立配置、二进制与 systemd 单元 ----------
 SS_BIN_SVC="${BINDIR}/ssservice"
@@ -44,6 +46,22 @@ ANYTLS_KEY="${CFGDIR}/anytls.key"
 ANYTLS_META="${CFGDIR}/anytls.meta"
 ANYTLS_UNIT_NAME="ss-rust-anytls.service"
 ANYTLS_UNIT="${UNITDIR}/${ANYTLS_UNIT_NAME}"
+
+WG_DIR="${CFGDIR}/wg"
+WG_PEERS_DIR="${WG_DIR}/peers"
+WG_CLIENTS_DIR="${WG_DIR}/clients"
+WG_SERVER_META="${WG_DIR}/server.meta"
+WG_SINGBOX_CFG="${WG_DIR}/wg-singbox.json"
+WG_IFACE="wg-ssrust"
+WG_KERNEL_CFG="${WG_SYSCONFDIR}/${WG_IFACE}.conf"
+WG_KERNEL_UNIT_NAME="wg-quick@${WG_IFACE}.service"
+WG_USERSPACE_UNIT_NAME="ss-rust-wg.service"
+WG_USERSPACE_UNIT="${UNITDIR}/${WG_USERSPACE_UNIT_NAME}"
+WG_SYSCTL_FILE="/etc/sysctl.d/99-ss-rust-wg.conf"
+WG_SUBNET_V4="10.66.66"
+WG_SUBNET_V6="fd42:66:66::"
+WG_DEFAULT_PORT="51820"
+WG_DEFAULT_MTU="1280"
 
 METHODS=(
   aes-128-gcm
@@ -90,6 +108,29 @@ write_secret_file() {
     cat > "$target"
   )
   chmod 0600 "$target"
+}
+
+ensure_wg_dirs() {
+  ensure_cfgdir
+  install -d -m 0700 "$WG_DIR" "$WG_PEERS_DIR" "$WG_CLIENTS_DIR"
+  chmod 0700 "$WG_DIR" "$WG_PEERS_DIR" "$WG_CLIENTS_DIR"
+}
+
+write_wg_kernel_file() {
+  local target=$1
+  install -d -m 0700 "$WG_SYSCONFDIR"
+  chmod 0700 "$WG_SYSCONFDIR"
+  (
+    umask 077
+    cat > "$target"
+  )
+  chmod 0600 "$target"
+}
+
+meta_get() {
+  local file=$1 key=$2
+  [[ -f $file ]] || return 0
+  awk -F'=' -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); sub(/\r$/, ""); print; exit }' "$file"
 }
 
 has_ipv6() {
@@ -202,6 +243,16 @@ valid_port() {
 valid_sni() {
   local s=${1:-}
   [[ -n $s && ${#s} -le 253 && $s =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]
+}
+
+valid_wg_peer_name() {
+  local n=${1:-}
+  [[ $n =~ ^[A-Za-z0-9_-]{1,32}$ ]]
+}
+
+valid_wg_mtu() {
+  local m=${1:-}
+  [[ $m =~ ^[0-9]+$ ]] && (( m >= 1280 && m <= 1500 ))
 }
 
 validate_safe_credential() {
@@ -403,6 +454,10 @@ config_port_for() {
       [[ -f $ANYTLS_CFG ]] || return 0
       json_read_bare "$ANYTLS_CFG" '.inbounds[0].listen_port // empty' 'listen_port'
       ;;
+    wg)
+      [[ -f $WG_SERVER_META ]] || return 0
+      meta_get "$WG_SERVER_META" WG_PORT
+      ;;
   esac
 }
 
@@ -412,6 +467,7 @@ default_port_for() {
     socks) printf '10808' ;;
     snell) printf '6160' ;;
     anytls) printf '8443' ;;
+    wg) printf '%s' "$WG_DEFAULT_PORT" ;;
   esac
 }
 
@@ -421,6 +477,7 @@ proto_display_name() {
     socks) printf 'SOCKS5' ;;
     snell) printf 'Snell' ;;
     anytls) printf 'AnyTLS' ;;
+    wg) printf 'WireGuard' ;;
   esac
 }
 
@@ -439,13 +496,28 @@ port_in_use_by_system() {
   return 1
 }
 
+port_in_use_udp() {
+  local port=$1 addr addrs=''
+  if command -v ss >/dev/null 2>&1; then
+    addrs=$(ss -H -uln 2>/dev/null | awk '{print $5}' || true)
+  elif command -v netstat >/dev/null 2>&1; then
+    addrs=$(netstat -uln 2>/dev/null | awk 'NR>2 {print $4}' || true)
+  fi
+  for addr in $addrs; do
+    if [[ ${addr##*:} == "$port" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 port_conflict_reason() {
   local port=$1 self_proto=${2:-} p p_port own_port=""
   if ! valid_port "$port"; then
     echo "端口必须是 1-65535 的整数."
     return 1
   fi
-  for p in ss socks snell anytls; do
+  for p in ss socks snell anytls wg; do
     p_port=$(config_port_for "$p" || true)
     [[ -n $p_port ]] || continue
     if [[ $p == "$self_proto" ]]; then
@@ -505,12 +577,29 @@ choose_cli_port() {
 }
 
 # ---------- 协议状态与服务管理 ----------
+wg_installed_backend() {
+  meta_get "$WG_SERVER_META" WG_BACKEND
+}
+
+wg_uses_anytls_binary() {
+  [[ -f $WG_SERVER_META ]] \
+    && [[ $(meta_get "$WG_SERVER_META" WG_BACKEND) == "userspace" ]] \
+    && [[ -f $WG_SINGBOX_CFG ]]
+}
+
 unit_name_for() {
   case "$1" in
     ss) printf '%s' "$SS_UNIT_NAME" ;;
     socks) printf '%s' "$SOCKS_UNIT_NAME" ;;
     snell) printf '%s' "$SNELL_UNIT_NAME" ;;
     anytls) printf '%s' "$ANYTLS_UNIT_NAME" ;;
+    wg)
+      if [[ $(wg_installed_backend) == "kernel" ]]; then
+        printf '%s' "$WG_KERNEL_UNIT_NAME"
+      else
+        printf '%s' "$WG_USERSPACE_UNIT_NAME"
+      fi
+      ;;
   esac
 }
 
@@ -524,6 +613,14 @@ proto_installed() {
     socks) [[ -x $SS_BIN_SVC && -x $SS_BIN_LOCAL && -f $SOCKS_CFG && -f $SOCKS_AUTH ]] ;;
     snell) [[ -x $SNELL_BIN && -f $SNELL_CFG ]] ;;
     anytls) [[ -x $ANYTLS_BIN && -f $ANYTLS_CFG ]] ;;
+    wg)
+      [[ -f $WG_SERVER_META ]] || return 1
+      case "$(wg_installed_backend)" in
+        kernel) [[ -f $WG_KERNEL_CFG ]] ;;
+        userspace) [[ -x $ANYTLS_BIN && -f $WG_SINGBOX_CFG ]] ;;
+        *) return 1 ;;
+      esac
+      ;;
   esac
 }
 
@@ -575,15 +672,19 @@ firewall_open() {
     return 0
   fi
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep '^Status: active' >/dev/null; then
-    ufw allow "$p/tcp" >/dev/null 2>&1 || true
-    [[ $mode == tcp_udp ]] && ufw allow "$p/udp" >/dev/null 2>&1 || true
+    [[ $mode == tcp || $mode == tcp_udp ]] && ufw allow "$p/tcp" >/dev/null 2>&1 || true
+    [[ $mode == udp || $mode == tcp_udp ]] && ufw allow "$p/udp" >/dev/null 2>&1 || true
   elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    firewall-cmd --permanent --add-port="$p/tcp" >/dev/null 2>&1 || true
-    [[ $mode == tcp_udp ]] && firewall-cmd --permanent --add-port="$p/udp" >/dev/null 2>&1 || true
+    [[ $mode == tcp || $mode == tcp_udp ]] && firewall-cmd --permanent --add-port="$p/tcp" >/dev/null 2>&1 || true
+    [[ $mode == udp || $mode == tcp_udp ]] && firewall-cmd --permanent --add-port="$p/udp" >/dev/null 2>&1 || true
     firewall-cmd --reload >/dev/null 2>&1 || true
   else
-    local label="TCP"
-    [[ $mode == tcp_udp ]] && label="TCP+UDP"
+    local label="TCP+UDP"
+    case "$mode" in
+      tcp) label="TCP" ;;
+      udp) label="UDP" ;;
+      tcp_udp) label="TCP+UDP" ;;
+    esac
     note "未检测到 ufw/firewalld，如开启了云防火墙请手动放行 ${p} (${label})!"
   fi
 }
@@ -596,7 +697,7 @@ enable_systfo() {
 }
 
 systemd_apply_and_verify() {
-  local proto=$1 port=$2 unit i
+  local proto=$1 port=$2 unit i listen_ok
   if [[ $SKIP_SYSTEMD == "1" ]]; then
     return 0
   fi
@@ -605,7 +706,13 @@ systemd_apply_and_verify() {
   systemctl enable --now "$unit" >/dev/null 2>&1 || systemctl enable "$unit" >/dev/null 2>&1 || true
   systemctl restart "$unit"
   for ((i = 0; i < 10; i++)); do
-    if proto_running "$proto" && port_in_use_by_system "$port"; then
+    listen_ok=0
+    if [[ $proto == "wg" ]]; then
+      port_in_use_udp "$port" && listen_ok=1
+    else
+      port_in_use_by_system "$port" && listen_ok=1
+    fi
+    if proto_running "$proto" && (( listen_ok == 1 )); then
       return 0
     fi
     sleep 0.5
@@ -1275,6 +1382,775 @@ EOF
 }
 
 # ==========================================================
+# 协议 5: WireGuard (双引擎 kernel / userspace + 多设备 Peer 管理)
+# ==========================================================
+resolve_wg_backend() {
+  local pref=${1:-$WG_BACKEND_PREF}
+  case "$pref" in
+    auto|kernel|userspace) ;;
+    *) die "无效的 SS_RUST_WG_BACKEND: ${pref} (可选: auto|kernel|userspace)" ;;
+  esac
+
+  if [[ $pref == "userspace" ]]; then
+    WG_RESOLVED_BACKEND="userspace"
+    return 0
+  fi
+
+  if [[ $pref == "kernel" ]]; then
+    if [[ $SKIP_SYSTEMD == "1" ]]; then
+      WG_RESOLVED_BACKEND="kernel"
+      return 0
+    fi
+    if ! command -v wg >/dev/null 2>&1 || ! command -v wg-quick >/dev/null 2>&1; then
+      note "正在安装 wireguard-tools..."
+      ensure_pkg wireguard-tools || die "未安装 wireguard-tools 且自动安装失败."
+    fi
+    if ! command -v iptables >/dev/null 2>&1; then
+      note "正在安装 iptables..."
+      ensure_pkg iptables || die "未安装 iptables 且自动安装失败."
+    fi
+    command -v qrencode >/dev/null 2>&1 || ensure_pkg qrencode || true
+    modprobe wireguard 2>/dev/null || true
+    ip link del dev ssrustwgprobe0 2>/dev/null || true
+    if ip link add dev ssrustwgprobe0 type wireguard 2>/dev/null && ip link del dev ssrustwgprobe0 2>/dev/null; then
+      if iptables -t nat -L -n >/dev/null 2>&1; then
+        WG_RESOLVED_BACKEND="kernel"
+        return 0
+      fi
+      die "已强制 kernel 模式，但 iptables NAT 表不可用."
+    fi
+    die "已强制 kernel 模式，但当前内核不支持 WireGuard 接口 (ip link add type wireguard 失败)."
+  fi
+
+  # pref == auto
+  if [[ $SKIP_SYSTEMD == "1" ]]; then
+    WG_RESOLVED_BACKEND="userspace"
+    return 0
+  fi
+
+  if ! command -v wg >/dev/null 2>&1 || ! command -v wg-quick >/dev/null 2>&1; then
+    ensure_pkg wireguard-tools || true
+  fi
+  if ! command -v iptables >/dev/null 2>&1; then
+    ensure_pkg iptables || true
+  fi
+  command -v qrencode >/dev/null 2>&1 || ensure_pkg qrencode || true
+
+  if command -v wg >/dev/null 2>&1 && command -v wg-quick >/dev/null 2>&1 && command -v iptables >/dev/null 2>&1; then
+    modprobe wireguard 2>/dev/null || true
+    ip link del dev ssrustwgprobe0 2>/dev/null || true
+    if ip link add dev ssrustwgprobe0 type wireguard 2>/dev/null \
+      && ip link del dev ssrustwgprobe0 2>/dev/null \
+      && iptables -t nat -L -n >/dev/null 2>&1; then
+      WG_RESOLVED_BACKEND="kernel"
+      return 0
+    fi
+  fi
+
+  note "当前环境不支持内核 WireGuard 或 iptables NAT，自动回退至 userspace (sing-box) 引擎."
+  WG_RESOLVED_BACKEND="userspace"
+}
+
+wg_gen_keypair() {
+  local priv='' pub='' out=''
+  if command -v wg >/dev/null 2>&1; then
+    priv=$(wg genkey 2>/dev/null | tr -d '\r\n' || true)
+    if [[ -n $priv ]]; then
+      pub=$(printf '%s\n' "$priv" | wg pubkey 2>/dev/null | tr -d '\r\n' || true)
+    fi
+  else
+    ensure_anytls_binary
+    out=$("$ANYTLS_BIN" generate wg-keypair 2>/dev/null || true)
+    priv=$(printf '%s\n' "$out" | sed -nE 's/^[[:space:]]*PrivateKey:[[:space:]]*([^[:space:]]+).*/\1/p' | head -n1 | tr -d '\r\n')
+    pub=$(printf '%s\n' "$out" | sed -nE 's/^[[:space:]]*PublicKey:[[:space:]]*([^[:space:]]+).*/\1/p' | head -n1 | tr -d '\r\n')
+  fi
+  [[ ${#priv} -eq 44 && ${#pub} -eq 44 ]] || die "生成 WireGuard 密钥对失败."
+  WG_GEN_PRIV=$priv
+  WG_GEN_PUB=$pub
+}
+
+wg_gen_psk() {
+  local psk=''
+  if command -v wg >/dev/null 2>&1; then
+    psk=$(wg genpsk 2>/dev/null | tr -d '\r\n' || true)
+  fi
+  if [[ ${#psk} -ne 44 ]]; then
+    psk=$(head -c 32 /dev/urandom | base64 -w0)
+  fi
+  [[ ${#psk} -eq 44 ]] || die "生成 WireGuard PresharedKey 失败."
+  printf '%s' "$psk"
+}
+
+wg_detect_egress_if4() {
+  ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true
+}
+
+wg_detect_egress_if6() {
+  ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true
+}
+
+wg_configure_sysctl() {
+  [[ $SKIP_SYSTEMD == "1" ]] && return 0
+  local has_v6=$1
+  install -d -m 0755 "$(dirname "$WG_SYSCTL_FILE")"
+  {
+    echo "net.ipv4.ip_forward=1"
+    [[ $has_v6 == "1" ]] && echo "net.ipv6.conf.all.forwarding=1"
+  } > "$WG_SYSCTL_FILE"
+  chmod 0644 "$WG_SYSCTL_FILE"
+  command -v sysctl >/dev/null 2>&1 && sysctl --system >/dev/null 2>&1 || true
+}
+
+wg_peer_meta_path() {
+  local name=$1
+  valid_wg_peer_name "$name" || die "无效的 Peer 名称: ${name} (仅允许 1-32 位字母、数字、下划线或短横线)."
+  printf '%s/%s.meta' "$WG_PEERS_DIR" "$name"
+}
+
+wg_peer_client_path() {
+  local name=$1
+  valid_wg_peer_name "$name" || die "无效的 Peer 名称: ${name}"
+  printf '%s/%s.conf' "$WG_CLIENTS_DIR" "$name"
+}
+
+wg_peer_exists() {
+  local name=$1
+  valid_wg_peer_name "$name" || return 1
+  [[ -f "${WG_PEERS_DIR}/${name}.meta" ]]
+}
+
+wg_list_peer_names() {
+  [[ -d $WG_PEERS_DIR ]] || return 0
+  local prev_nullglob f pname pid rows=()
+  prev_nullglob=$(shopt -p nullglob || true)
+  shopt -s nullglob
+  for f in "${WG_PEERS_DIR}"/*.meta; do
+    pname=$(meta_get "$f" PEER_NAME)
+    pid=$(meta_get "$f" PEER_ID)
+    [[ -n $pname && $pid =~ ^[0-9]+$ ]] || continue
+    rows+=("${pid}:${pname}")
+  done
+  eval "$prev_nullglob"
+  (( ${#rows[@]} > 0 )) || return 0
+  printf '%s\n' "${rows[@]}" | sort -t: -k1,1n | cut -d: -f2-
+}
+
+wg_peer_count() {
+  local names
+  names=$(wg_list_peer_names || true)
+  if [[ -z $names ]]; then
+    printf '0'
+  else
+    printf '%s\n' "$names" | wc -l | tr -d ' '
+  fi
+}
+
+wg_next_free_octet() {
+  local prev_nullglob f id used="" oct
+  prev_nullglob=$(shopt -p nullglob || true)
+  shopt -s nullglob
+  if [[ -d $WG_PEERS_DIR ]]; then
+    for f in "${WG_PEERS_DIR}"/*.meta; do
+      id=$(meta_get "$f" PEER_ID)
+      [[ $id =~ ^[0-9]+$ ]] && used+=" ${id} "
+    done
+  fi
+  eval "$prev_nullglob"
+  for ((oct = 2; oct <= 254; oct++)); do
+    if [[ $used != *" ${oct} "* ]]; then
+      printf '%s' "$oct"
+      return 0
+    fi
+  done
+  die "WireGuard 子网 IP 已耗尽 (最多支持 253 个设备: .2 - .254)."
+}
+
+wg_next_auto_peer_name() {
+  local n=1 cand
+  while true; do
+    cand="peer${n}"
+    if ! wg_peer_exists "$cand"; then
+      printf '%s' "$cand"
+      return 0
+    fi
+    ((n++))
+  done
+}
+
+read_wg_server_meta() {
+  [[ -f $WG_SERVER_META ]] || die "未找到 WireGuard 服务端元数据: ${WG_SERVER_META}"
+  wg_backend=$(meta_get "$WG_SERVER_META" WG_BACKEND)
+  wg_port=$(meta_get "$WG_SERVER_META" WG_PORT)
+  wg_mtu=$(meta_get "$WG_SERVER_META" WG_MTU)
+  wg_has_ipv6=$(meta_get "$WG_SERVER_META" WG_HAS_IPV6)
+  wg_server_priv=$(meta_get "$WG_SERVER_META" WG_SERVER_PRIV)
+  wg_server_pub=$(meta_get "$WG_SERVER_META" WG_SERVER_PUB)
+  wg_egress_if4=$(meta_get "$WG_SERVER_META" WG_EGRESS_IF4)
+  wg_egress_if6=$(meta_get "$WG_SERVER_META" WG_EGRESS_IF6)
+  [[ -n $wg_mtu ]] || wg_mtu=$WG_DEFAULT_MTU
+  [[ -n $wg_has_ipv6 ]] || wg_has_ipv6="0"
+}
+
+write_wg_server_meta() {
+  ensure_wg_dirs
+  write_secret_file "$WG_SERVER_META" <<EOF
+WG_BACKEND=${wg_backend}
+WG_PORT=${wg_port}
+WG_MTU=${wg_mtu}
+WG_HAS_IPV6=${wg_has_ipv6}
+WG_SERVER_PRIV=${wg_server_priv}
+WG_SERVER_PUB=${wg_server_pub}
+WG_EGRESS_IF4=${wg_egress_if4}
+WG_EGRESS_IF6=${wg_egress_if6}
+EOF
+}
+
+read_wg_peer_meta() {
+  local meta_file
+  meta_file=$(wg_peer_meta_path "$1")
+  [[ -f $meta_file ]] || die "Peer '${1}' 不存在."
+  peer_name=$(meta_get "$meta_file" PEER_NAME)
+  peer_id=$(meta_get "$meta_file" PEER_ID)
+  peer_ipv4=$(meta_get "$meta_file" PEER_IPV4)
+  peer_ipv6=$(meta_get "$meta_file" PEER_IPV6)
+  peer_priv=$(meta_get "$meta_file" PEER_PRIV)
+  peer_pub=$(meta_get "$meta_file" PEER_PUB)
+  peer_psk=$(meta_get "$meta_file" PEER_PSK)
+}
+
+write_wg_peer_meta() {
+  local meta_file
+  meta_file=$(wg_peer_meta_path "$peer_name")
+  ensure_wg_dirs
+  write_secret_file "$meta_file" <<EOF
+PEER_NAME=${peer_name}
+PEER_ID=${peer_id}
+PEER_IPV4=${peer_ipv4}
+PEER_IPV6=${peer_ipv6}
+PEER_PRIV=${peer_priv}
+PEER_PUB=${peer_pub}
+PEER_PSK=${peer_psk}
+EOF
+}
+
+wg_render_kernel_config() {
+  read_wg_server_meta
+  local addr_line="${WG_SUBNET_V4}.1/24"
+  [[ $wg_has_ipv6 == "1" ]] && addr_line+=", ${WG_SUBNET_V6}1/64"
+
+  local if4=${wg_egress_if4:-}
+  [[ -z $if4 ]] && if4=$(wg_detect_egress_if4)
+  local if6=${wg_egress_if6:-}
+  [[ $wg_has_ipv6 == "1" && -z $if6 ]] && if6=$(wg_detect_egress_if6)
+
+  local postup="iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+  local postdown="iptables -D FORWARD -i %i -j ACCEPT || true; iptables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || true; iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu || true"
+  if [[ -n $if4 ]]; then
+    postup="iptables -t nat -A POSTROUTING -s ${WG_SUBNET_V4}.0/24 -o ${if4} -j MASQUERADE; ${postup}"
+    postdown="iptables -t nat -D POSTROUTING -s ${WG_SUBNET_V4}.0/24 -o ${if4} -j MASQUERADE || true; ${postdown}"
+  fi
+  if [[ $wg_has_ipv6 == "1" && -n $if6 ]]; then
+    postup+="; ip6tables -t nat -A POSTROUTING -s ${WG_SUBNET_V6}/64 -o ${if6} -j MASQUERADE; ip6tables -A FORWARD -i %i -j ACCEPT; ip6tables -A FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; ip6tables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+    postdown+="; ip6tables -t nat -D POSTROUTING -s ${WG_SUBNET_V6}/64 -o ${if6} -j MASQUERADE || true; ip6tables -D FORWARD -i %i -j ACCEPT || true; ip6tables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || true; ip6tables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu || true"
+  fi
+
+  local tmp_cfg pname
+  tmp_cfg=$(umask 077 && mktemp)
+  {
+    cat <<EOF
+# Managed by ss-rust.sh v${SH_VER} (WireGuard kernel)
+[Interface]
+Address = ${addr_line}
+ListenPort = ${wg_port}
+PrivateKey = ${wg_server_priv}
+MTU = ${wg_mtu}
+PostUp = ${postup}
+PostDown = ${postdown}
+EOF
+    while IFS= read -r pname; do
+      [[ -n $pname ]] || continue
+      read_wg_peer_meta "$pname"
+      local allowed="${peer_ipv4}/32"
+      [[ $wg_has_ipv6 == "1" && -n $peer_ipv6 ]] && allowed+=", ${peer_ipv6}/128"
+      cat <<EOF
+
+# Peer: ${peer_name}
+[Peer]
+PublicKey = ${peer_pub}
+PresharedKey = ${peer_psk}
+AllowedIPs = ${allowed}
+EOF
+    done < <(wg_list_peer_names)
+  } > "$tmp_cfg"
+  write_wg_kernel_file "$WG_KERNEL_CFG" < "$tmp_cfg"
+  rm -f "$tmp_cfg"
+}
+
+wg_render_singbox_config() {
+  read_wg_server_meta
+  ensure_anytls_binary
+  ensure_wg_dirs
+
+  local addr_json="\"${WG_SUBNET_V4}.1/24\""
+  [[ $wg_has_ipv6 == "1" ]] && addr_json+=", \"${WG_SUBNET_V6}1/64\""
+
+  local peers_json="" first=1 pname allowed_json
+  while IFS= read -r pname; do
+    [[ -n $pname ]] || continue
+    read_wg_peer_meta "$pname"
+    allowed_json="\"${peer_ipv4}/32\""
+    [[ $wg_has_ipv6 == "1" && -n $peer_ipv6 ]] && allowed_json+=", \"${peer_ipv6}/128\""
+    if (( first == 0 )); then
+      peers_json+=$',\n'
+    fi
+    first=0
+    peers_json+=$(cat <<EOF
+        {
+          "public_key": "$(json_escape "$peer_pub")",
+          "pre_shared_key": "$(json_escape "$peer_psk")",
+          "allowed_ips": [${allowed_json}]
+        }
+EOF
+)
+  done < <(wg_list_peer_names)
+
+  write_secret_file "$WG_SINGBOX_CFG" <<EOF
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "wg-ep",
+      "system": false,
+      "mtu": ${wg_mtu},
+      "address": [${addr_json}],
+      "private_key": "$(json_escape "$wg_server_priv")",
+      "listen_port": ${wg_port},
+      "peers": [
+${peers_json}
+      ]
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "final": "direct"
+  }
+}
+EOF
+  "$ANYTLS_BIN" check -c "$WG_SINGBOX_CFG" >/dev/null || die "WireGuard (sing-box) 配置文件校验失败 (sing-box check)."
+}
+
+wg_render_server_config() {
+  read_wg_server_meta
+  if [[ $wg_backend == "kernel" ]]; then
+    wg_render_kernel_config
+  else
+    wg_render_singbox_config
+  fi
+}
+
+wg_render_client_conf() {
+  local target_name=$1 host_override=${2:-}
+  read_wg_server_meta
+  read_wg_peer_meta "$target_name"
+
+  local endpoint_host=$host_override
+  if [[ -z $endpoint_host ]]; then
+    endpoint_host=$(get_ip4)
+    if [[ $endpoint_host == IPv4_Error ]]; then
+      endpoint_host=$(get_ip6)
+    fi
+  fi
+  [[ $endpoint_host == IPv4_Error || $endpoint_host == IPv6_Error || -z $endpoint_host ]] && endpoint_host="YOUR_SERVER_IP"
+
+  local client_addr="${peer_ipv4}/32" allowed_ips="0.0.0.0/0"
+  if [[ $wg_has_ipv6 == "1" && -n $peer_ipv6 ]]; then
+    client_addr+=", ${peer_ipv6}/128"
+    allowed_ips="0.0.0.0/0, ::/0"
+  fi
+
+  local conf_file
+  conf_file=$(wg_peer_client_path "$peer_name")
+  ensure_wg_dirs
+  write_secret_file "$conf_file" <<EOF
+[Interface]
+PrivateKey = ${peer_priv}
+Address = ${client_addr}
+DNS = 1.1.1.1, 8.8.8.8
+MTU = ${wg_mtu}
+
+[Peer]
+PublicKey = ${wg_server_pub}
+PresharedKey = ${peer_psk}
+Endpoint = $(uri_host "$endpoint_host"):${wg_port}
+AllowedIPs = ${allowed_ips}
+PersistentKeepalive = 25
+EOF
+}
+
+wg_render_all_client_confs() {
+  local host_override=${1:-} pname
+  if [[ -z $host_override ]]; then
+    host_override=$(get_ip4)
+    if [[ $host_override == IPv4_Error ]]; then
+      host_override=$(get_ip6)
+    fi
+  fi
+  while IFS= read -r pname; do
+    [[ -n $pname ]] || continue
+    wg_render_client_conf "$pname" "$host_override"
+  done < <(wg_list_peer_names)
+}
+
+wg_reload_peers() {
+  [[ $SKIP_SYSTEMD == "1" ]] && return 0
+  read_wg_server_meta
+  if [[ $wg_backend == "kernel" ]]; then
+    if proto_running wg; then
+      local stripped
+      stripped=$(umask 077 && mktemp)
+      if wg-quick strip "$WG_KERNEL_CFG" > "$stripped" 2>/dev/null \
+        && wg syncconf "$WG_IFACE" "$stripped" >/dev/null 2>&1; then
+        rm -f "$stripped"
+        return 0
+      fi
+      rm -f "$stripped"
+      systemctl restart "$WG_KERNEL_UNIT_NAME"
+    fi
+  else
+    if proto_running wg; then
+      systemctl restart "$WG_USERSPACE_UNIT_NAME"
+    fi
+  fi
+}
+
+install_wg_core() {
+  local port=$1 init_peer=${2:-peer1} mtu=${3:-$WG_DEFAULT_MTU}
+  assert_port_available "$port" wg
+  [[ -z $init_peer ]] && init_peer="peer1"
+  valid_wg_peer_name "$init_peer" || die "无效的 Peer 名称: ${init_peer} (仅允许 1-32 位字母、数字、下划线或短横线)."
+  valid_wg_mtu "$mtu" || die "无效的 WireGuard MTU: ${mtu} (允许范围 1280-1500)."
+
+  local old_backend=""
+  if [[ -f $WG_SERVER_META ]]; then
+    old_backend=$(meta_get "$WG_SERVER_META" WG_BACKEND)
+  fi
+
+  if [[ $WG_BACKEND_PREF == "auto" && ( $old_backend == "kernel" || $old_backend == "userspace" ) ]]; then
+    if [[ $SKIP_SYSTEMD == "1" ]]; then
+      WG_RESOLVED_BACKEND=$old_backend
+    else
+      resolve_wg_backend "$old_backend"
+    fi
+  else
+    resolve_wg_backend "$WG_BACKEND_PREF"
+  fi
+  local backend=$WG_RESOLVED_BACKEND
+
+  if [[ -n $old_backend && $old_backend != "$backend" ]]; then
+    if [[ $SKIP_SYSTEMD != "1" ]]; then
+      systemctl disable --now "$WG_KERNEL_UNIT_NAME" "$WG_USERSPACE_UNIT_NAME" >/dev/null 2>&1 || true
+    fi
+    rm -f "$WG_USERSPACE_UNIT" "$WG_KERNEL_CFG" "$WG_SINGBOX_CFG"
+  fi
+
+  local has_v6=0
+  has_ipv6 && has_v6=1
+
+  local s_priv="" s_pub=""
+  if [[ -f $WG_SERVER_META ]]; then
+    s_priv=$(meta_get "$WG_SERVER_META" WG_SERVER_PRIV)
+    s_pub=$(meta_get "$WG_SERVER_META" WG_SERVER_PUB)
+  fi
+  if [[ ${#s_priv} -ne 44 || ${#s_pub} -ne 44 ]]; then
+    wg_gen_keypair
+    s_priv=$WG_GEN_PRIV
+    s_pub=$WG_GEN_PUB
+  fi
+
+  if [[ $backend == "userspace" ]]; then
+    ensure_anytls_binary
+  else
+    wg_configure_sysctl "$has_v6"
+  fi
+
+  local eg4="" eg6=""
+  eg4=$(wg_detect_egress_if4)
+  [[ $has_v6 == "1" ]] && eg6=$(wg_detect_egress_if6)
+
+  wg_backend=$backend
+  wg_port=$port
+  wg_mtu=$mtu
+  wg_has_ipv6=$has_v6
+  wg_server_priv=$s_priv
+  wg_server_pub=$s_pub
+  wg_egress_if4=$eg4
+  wg_egress_if6=$eg6
+  write_wg_server_meta
+
+  if (( $(wg_peer_count) == 0 )); then
+    local oct psk
+    oct=$(wg_next_free_octet)
+    wg_gen_keypair
+    psk=$(wg_gen_psk)
+    peer_name=$init_peer
+    peer_id=$oct
+    peer_ipv4="${WG_SUBNET_V4}.${oct}"
+    peer_ipv6="${WG_SUBNET_V6}${oct}"
+    peer_priv=$WG_GEN_PRIV
+    peer_pub=$WG_GEN_PUB
+    peer_psk=$psk
+    write_wg_peer_meta
+  fi
+
+  wg_render_server_config
+  wg_render_all_client_confs
+
+  if [[ $backend == "userspace" ]]; then
+    write_systemd_unit "$WG_USERSPACE_UNIT" "WireGuard Userspace Service (sing-box)" "${ANYTLS_BIN} run -c ${WG_SINGBOX_CFG}"
+  fi
+
+  firewall_open "$port" udp
+  systemd_apply_and_verify wg "$port"
+
+  local pcount
+  pcount=$(wg_peer_count)
+  hr
+  echo -e " WireGuard 已部署"
+  echo -e " 引擎  ：$(gn "$backend")"
+  echo -e " 端口  ：$(gn "${port}/udp")"
+  echo -e " MTU   ：$(gn "$mtu")"
+  echo -e " 公钥  ：$(gn "$wg_server_pub")"
+  echo -e " 设备数：$(gn "$pcount")"
+  hr
+}
+
+wg_add_peer_core() {
+  proto_installed wg || die "WireGuard 尚未安装，请先安装 WireGuard."
+  local name=${1:-}
+  if [[ -z $name ]]; then
+    name=$(wg_next_auto_peer_name)
+  fi
+  valid_wg_peer_name "$name" || die "无效的 Peer 名称: ${name} (仅允许 1-32 位字母、数字、下划线或短横线)."
+  if wg_peer_exists "$name"; then
+    die "Peer '${name}' 已存在，请更换名称."
+  fi
+
+  read_wg_server_meta
+  local oct psk
+  oct=$(wg_next_free_octet)
+  wg_gen_keypair
+  psk=$(wg_gen_psk)
+  peer_name=$name
+  peer_id=$oct
+  peer_ipv4="${WG_SUBNET_V4}.${oct}"
+  peer_ipv6="${WG_SUBNET_V6}${oct}"
+  peer_priv=$WG_GEN_PRIV
+  peer_pub=$WG_GEN_PUB
+  peer_psk=$psk
+  write_wg_peer_meta
+
+  wg_render_server_config
+  wg_render_client_conf "$name"
+  wg_reload_peers
+
+  WG_LAST_ADDED_PEER=$name
+  info "已新增 WireGuard Peer: ${name} (${peer_ipv4}/32)"
+}
+
+wg_del_peer_core() {
+  proto_installed wg || die "WireGuard 尚未安装."
+  local name=${1:-}
+  [[ -n $name ]] || die "请指定要删除的 Peer 名称 (用法: ./ss-rust.sh wg-del <peer_name>)."
+  valid_wg_peer_name "$name" || die "无效的 Peer 名称: ${name}"
+  wg_peer_exists "$name" || die "Peer '${name}' 不存在."
+
+  local cnt
+  cnt=$(wg_peer_count)
+  if (( cnt <= 1 )); then
+    die "不能删除最后一个 Peer '${name}'；如需彻底移除请执行 ./ss-rust.sh uninstall wg 或先新增其他 Peer."
+  fi
+
+  rm -f "$(wg_peer_meta_path "$name")" "$(wg_peer_client_path "$name")"
+  wg_render_server_config
+  wg_reload_peers
+  info "已删除 WireGuard Peer: ${name}"
+}
+
+wg_update_port() {
+  local new_port=$1
+  proto_installed wg || die "WireGuard 尚未安装."
+  assert_port_available "$new_port" wg
+  read_wg_server_meta
+  wg_port=$new_port
+  write_wg_server_meta
+  wg_render_server_config
+  wg_render_all_client_confs
+  firewall_open "$new_port" udp
+  systemd_apply_and_verify wg "$new_port"
+  info "WireGuard 监听端口已更新为 ${new_port}/udp，并已同步所有客户端配置."
+}
+
+wg_update_mtu() {
+  local new_mtu=$1
+  proto_installed wg || die "WireGuard 尚未安装."
+  valid_wg_mtu "$new_mtu" || die "无效的 WireGuard MTU: ${new_mtu} (允许范围 1280-1500)."
+  read_wg_server_meta
+  wg_mtu=$new_mtu
+  write_wg_server_meta
+  wg_render_server_config
+  wg_render_all_client_confs
+  if [[ $SKIP_SYSTEMD != "1" ]] && proto_running wg; then
+    systemctl restart "$(unit_name_for wg)"
+  fi
+  info "WireGuard MTU 已更新为 ${new_mtu}，并已同步所有客户端配置."
+}
+
+wg_list_peers() {
+  proto_installed wg || die "WireGuard 尚未安装."
+  read_wg_server_meta
+  echo && echo -e "$(cn "WireGuard Peer 列表 (${wg_backend}, :${wg_port}/udp, MTU=${wg_mtu})：")"
+  echo "————————————————————————————————————————————————————————————————————————————————"
+  printf " %-16s %-16s %-22s %-44s %s\n" "Peer" "IPv4" "IPv6" "PublicKey" "ConfPath"
+  echo "————————————————————————————————————————————————————————————————————————————————"
+  local pname v6_col conf_path
+  while IFS= read -r pname; do
+    [[ -n $pname ]] || continue
+    read_wg_peer_meta "$pname"
+    v6_col="-"
+    [[ $wg_has_ipv6 == "1" && -n $peer_ipv6 ]] && v6_col="${peer_ipv6}/128"
+    conf_path=$(wg_peer_client_path "$peer_name")
+    printf " %-16s %-16s %-22s %-44s %s\n" "$peer_name" "${peer_ipv4}/32" "$v6_col" "$peer_pub" "$conf_path"
+  done < <(wg_list_peer_names)
+  echo "————————————————————————————————————————————————————————————————————————————————" && echo
+}
+
+view_wg_peer() {
+  local target_peer=$1
+  read_wg_server_meta
+  read_wg_peer_meta "$target_peer"
+
+  local ipv4 ipv6 host_ip tag node conf_file allowed_ips
+  ipv4=$(get_ip4); ipv6=$(get_ip6); tag=$(node_tag)
+  host_ip=$ipv4; [[ $host_ip == IPv4_Error ]] && host_ip=$ipv6
+  [[ $host_ip == IPv6_Error || -z $host_ip ]] && host_ip="YOUR_SERVER_IP"
+  node="${tag}-WG-${peer_name}"
+  conf_file=$(wg_peer_client_path "$peer_name")
+  wg_render_client_conf "$peer_name" "$host_ip"
+
+  allowed_ips="0.0.0.0/0"
+  [[ $wg_has_ipv6 == "1" && -n $peer_ipv6 ]] && allowed_ips="0.0.0.0/0, ::/0"
+
+  echo && echo -e "$(cn "WireGuard Peer 配置 [${peer_name}] (${wg_backend}, :${wg_port}/udp, MTU=${wg_mtu})：")"
+  echo "————————————————————————————————————————"
+  [[ $ipv4 != IPv4_Error ]] && echo -e " 地址 (IPv4)：$(gn "$ipv4")"
+  [[ $ipv6 != IPv6_Error ]] && echo -e " 地址 (IPv6)：$(gn "$ipv6")"
+  echo -e " 后端引擎 ：$(gn "$wg_backend")"
+  echo -e " 监听端口 ：$(gn "${wg_port}/udp")"
+  echo -e " 内网 IPv4：$(gn "${peer_ipv4}/32")"
+  [[ $wg_has_ipv6 == "1" && -n $peer_ipv6 ]] && echo -e " 内网 IPv6：$(gn "${peer_ipv6}/128")"
+  echo -e " MTU      ：$(gn "$wg_mtu")"
+  echo -e " 配置文件 ：$(gn "$conf_file")"
+  echo "————————————————————————————————————————"
+  echo -e "$(yn "1) 标准 WireGuard .conf (${conf_file})：")"
+  cat "$conf_file"
+  if command -v qrencode >/dev/null 2>&1; then
+    echo
+    echo -e "$(yn "终端二维码 (WireGuard App 扫码导入)：")"
+    qrencode -t ansiutf8 < "$conf_file" || true
+  else
+    note "未安装 qrencode，跳过终端二维码输出 (可复制上方 .conf 导入)."
+  fi
+  echo "————————————————————————————————————————"
+  echo -e "$(yn "2) Surge 配置：")"
+  local surge_sec="wg-${peer_name}"
+  cat <<EOF
+[Proxy]
+${node} = wireguard, section-name = ${surge_sec}
+
+[WireGuard ${surge_sec}]
+private-key = ${peer_priv}
+self-ip = ${peer_ipv4}
+EOF
+  [[ $wg_has_ipv6 == "1" && -n $peer_ipv6 ]] && echo "self-ip-v6 = ${peer_ipv6}"
+  cat <<EOF
+dns-server = 1.1.1.1, 8.8.8.8
+mtu = ${wg_mtu}
+peer = (public-key = ${wg_server_pub}, preshared-key = ${peer_psk}, allowed-ips = "${allowed_ips}", endpoint = $(uri_host "$host_ip"):${wg_port}, keepalive = 25)
+EOF
+  echo "————————————————————————————————————————"
+  echo -e "$(yn "3) Clash (Mihomo) YAML：")"
+  cat <<EOF
+- name: "${node}"
+  type: wireguard
+  server: ${host_ip}
+  port: ${wg_port}
+  ip: ${peer_ipv4}
+EOF
+  [[ $wg_has_ipv6 == "1" && -n $peer_ipv6 ]] && echo "  ipv6: ${peer_ipv6}"
+  cat <<EOF
+  private-key: "${peer_priv}"
+  public-key: "${wg_server_pub}"
+  pre-shared-key: "${peer_psk}"
+  mtu: ${wg_mtu}
+  udp: true
+  remote-dns-resolve: true
+  dns: [1.1.1.1, 8.8.8.8]
+EOF
+  echo "————————————————————————————————————————"
+  echo -e "$(yn "4) Sing-box Endpoints JSON (v1.11+)：")"
+  local sb_addr_json="\"${peer_ipv4}/32\"" sb_allowed_json="\"0.0.0.0/0\""
+  if [[ $wg_has_ipv6 == "1" && -n $peer_ipv6 ]]; then
+    sb_addr_json+=", \"${peer_ipv6}/128\""
+    sb_allowed_json+=", \"::/0\""
+  fi
+  cat <<EOF
+{
+  "type": "wireguard",
+  "tag": "${node}",
+  "system": false,
+  "mtu": ${wg_mtu},
+  "address": [${sb_addr_json}],
+  "private_key": "$(json_escape "$peer_priv")",
+  "peers": [
+    {
+      "address": "$(json_escape "$host_ip")",
+      "port": ${wg_port},
+      "public_key": "$(json_escape "$wg_server_pub")",
+      "pre_shared_key": "$(json_escape "$peer_psk")",
+      "allowed_ips": [${sb_allowed_json}],
+      "persistent_keepalive_interval": 25
+    }
+  ]
+}
+EOF
+  echo "————————————————————————————————————————" && echo
+}
+
+view_wg() {
+  proto_installed wg || die "WireGuard 尚未安装."
+  local target_peer=${1:-} pname
+  if [[ -n $target_peer ]]; then
+    wg_peer_exists "$target_peer" || die "Peer '${target_peer}' 不存在."
+    view_wg_peer "$target_peer"
+    return 0
+  fi
+  wg_list_peers
+  while IFS= read -r pname; do
+    [[ -n $pname ]] || continue
+    view_wg_peer "$pname"
+  done < <(wg_list_peer_names)
+}
+
+# ==========================================================
 # 卸载、服务控制、更新与状态查询
 # ==========================================================
 cleanup_shared_ss_binary_if_unused() {
@@ -1283,28 +2159,60 @@ cleanup_shared_ss_binary_if_unused() {
   fi
 }
 
+cleanup_shared_anytls_binary_if_unused() {
+  if ! proto_installed anytls && ! wg_uses_anytls_binary; then
+    rm -f "$ANYTLS_BIN"
+  fi
+}
+
 uninstall_proto() {
   local proto=$1 unit unit_file
-  unit=$(unit_name_for "$proto")
-  unit_file=$(unit_path_for "$proto")
-  if [[ $SKIP_SYSTEMD != "1" ]]; then
-    systemctl disable --now "$unit" >/dev/null 2>&1 || true
-  fi
-  rm -f "$unit_file"
   case "$proto" in
     ss)
-      rm -f "$SS_CFG"
+      unit=$(unit_name_for ss)
+      unit_file=$(unit_path_for ss)
+      if [[ $SKIP_SYSTEMD != "1" ]]; then
+        systemctl disable --now "$unit" >/dev/null 2>&1 || true
+      fi
+      rm -f "$unit_file" "$SS_CFG"
       cleanup_shared_ss_binary_if_unused
       ;;
     socks)
-      rm -f "$SOCKS_CFG" "$SOCKS_AUTH"
+      unit=$(unit_name_for socks)
+      unit_file=$(unit_path_for socks)
+      if [[ $SKIP_SYSTEMD != "1" ]]; then
+        systemctl disable --now "$unit" >/dev/null 2>&1 || true
+      fi
+      rm -f "$unit_file" "$SOCKS_CFG" "$SOCKS_AUTH"
       cleanup_shared_ss_binary_if_unused
       ;;
     snell)
-      rm -f "$SNELL_CFG" "$SNELL_META" "$SNELL_BIN"
+      unit=$(unit_name_for snell)
+      unit_file=$(unit_path_for snell)
+      if [[ $SKIP_SYSTEMD != "1" ]]; then
+        systemctl disable --now "$unit" >/dev/null 2>&1 || true
+      fi
+      rm -f "$unit_file" "$SNELL_CFG" "$SNELL_META" "$SNELL_BIN"
       ;;
     anytls)
-      rm -f "$ANYTLS_CFG" "$ANYTLS_CRT" "$ANYTLS_KEY" "$ANYTLS_META" "$ANYTLS_BIN"
+      unit=$(unit_name_for anytls)
+      unit_file=$(unit_path_for anytls)
+      if [[ $SKIP_SYSTEMD != "1" ]]; then
+        systemctl disable --now "$unit" >/dev/null 2>&1 || true
+      fi
+      rm -f "$unit_file" "$ANYTLS_CFG" "$ANYTLS_CRT" "$ANYTLS_KEY" "$ANYTLS_META"
+      cleanup_shared_anytls_binary_if_unused
+      ;;
+    wg)
+      if [[ $SKIP_SYSTEMD != "1" ]]; then
+        systemctl disable --now "$WG_KERNEL_UNIT_NAME" "$WG_USERSPACE_UNIT_NAME" >/dev/null 2>&1 || true
+        rm -f "$WG_SYSCTL_FILE"
+        command -v sysctl >/dev/null 2>&1 && sysctl --system >/dev/null 2>&1 || true
+      fi
+      rm -f "$WG_USERSPACE_UNIT" "$WG_KERNEL_CFG"
+      rm -rf "$WG_DIR"
+      [[ $WG_SYSCONFDIR != "/etc/wireguard" ]] && { rmdir "$WG_SYSCONFDIR" 2>/dev/null || true; }
+      cleanup_shared_anytls_binary_if_unused
       ;;
     *)
       die "未知协议: ${proto}"
@@ -1325,6 +2233,13 @@ uninstall_all() {
     fi
     rm -f "$(unit_path_for "$p")"
   done
+  if [[ $SKIP_SYSTEMD != "1" ]]; then
+    systemctl disable --now "$WG_KERNEL_UNIT_NAME" "$WG_USERSPACE_UNIT_NAME" >/dev/null 2>&1 || true
+    rm -f "$WG_SYSCTL_FILE"
+    command -v sysctl >/dev/null 2>&1 && sysctl --system >/dev/null 2>&1 || true
+  fi
+  rm -f "$WG_USERSPACE_UNIT" "$WG_KERNEL_CFG"
+  [[ $WG_SYSCONFDIR != "/etc/wireguard" ]] && { rmdir "$WG_SYSCONFDIR" 2>/dev/null || true; }
   rm -f "$SS_BIN_SVC" "$SS_BIN_LEGACY" "$SS_BIN_SERVER" "$SS_BIN_LOCAL" "$SNELL_BIN" "$ANYTLS_BIN"
   rm -rf "$CFGDIR"
   if [[ $SKIP_SYSTEMD != "1" ]]; then
@@ -1344,7 +2259,7 @@ svc_action_proto() {
 
 svc_action_all() {
   local action=$1 p any=0
-  for p in ss socks snell anytls; do
+  for p in ss socks snell anytls wg; do
     if proto_installed "$p"; then
       any=1
       svc_action_proto "$action" "$p"
@@ -1367,48 +2282,54 @@ do_update_all() {
     svc_action_proto restart snell
     updated=1
   fi
-  if proto_installed anytls; then
+  if proto_installed anytls || wg_uses_anytls_binary; then
     download_anytls_binary
-    "$ANYTLS_BIN" check -c "$ANYTLS_CFG" >/dev/null || die "更新后 AnyTLS 配置校验失败."
-    svc_action_proto restart anytls
+    if proto_installed anytls; then
+      "$ANYTLS_BIN" check -c "$ANYTLS_CFG" >/dev/null || die "更新后 AnyTLS 配置校验失败."
+      svc_action_proto restart anytls
+    fi
+    if wg_uses_anytls_binary; then
+      "$ANYTLS_BIN" check -c "$WG_SINGBOX_CFG" >/dev/null || die "更新后 WireGuard (sing-box) 配置校验失败."
+      svc_action_proto restart wg
+    fi
     updated=1
+  elif proto_installed wg; then
+    note "WireGuard 使用系统内核模块 (kernel)，由系统包管理维护."
   fi
   if (( updated == 0 )); then
-    note "未发现任何已安装的协议."
+    note "未发现需要通过本脚本更新二进制的已安装协议."
   else
     info "已更新所有已安装组件并重启服务，配置完整保留."
   fi
 }
 
 view_all() {
-  local target=${1:-all} any=0
+  local target=${1:-all} peer=${2:-} any=0
   case "$target" in
-    ss|socks|snell|anytls)
-      case "$target" in
-        ss) view_ss ;;
-        socks) view_socks ;;
-        snell) view_snell ;;
-        anytls) view_anytls ;;
-      esac
-      ;;
+    ss) view_ss ;;
+    socks) view_socks ;;
+    snell) view_snell ;;
+    anytls) view_anytls ;;
+    wg) view_wg "$peer" ;;
     all)
       if proto_installed ss; then view_ss; any=1; fi
       if proto_installed socks; then view_socks; any=1; fi
       if proto_installed snell; then view_snell; any=1; fi
       if proto_installed anytls; then view_anytls; any=1; fi
+      if proto_installed wg; then view_wg "$peer"; any=1; fi
       (( any == 1 )) || note "当前没有已安装的协议."
       ;;
     *)
-      die "未知查看目标: ${target} (可选: ss|socks|snell|anytls|all)"
+      die "未知查看目标: ${target} (可选: ss|socks|snell|anytls|wg|all)"
       ;;
   esac
 }
 
 view_status() {
-  local p port badge ver
+  local p port badge ver listen_ok
   echo && echo -e "$(cn "Multi-Protocol 服务状态与端口监听：")"
   echo "————————————————————————————————————————"
-  for p in ss socks snell anytls; do
+  for p in ss socks snell anytls wg; do
     badge=$(status_badge "$p")
     if proto_installed "$p"; then
       port=$(config_port_for "$p" || true)
@@ -1433,9 +2354,27 @@ view_status() {
           ver=$("$ANYTLS_BIN" version 2>/dev/null | head -n1 || echo "sing-box")
           echo -e " $(proto_display_name "$p"): [${badge}] | 端口: $(gn "${port:-?}") | SNI: ${anytls_sni} | ${ver}"
           ;;
+        wg)
+          read_wg_server_meta
+          local pcount; pcount=$(wg_peer_count)
+          if [[ $wg_backend == "kernel" ]]; then
+            ver=$(wg --version 2>/dev/null | head -n1 || echo "wireguard-kernel")
+          else
+            ver=$("$ANYTLS_BIN" version 2>/dev/null | head -n1 || echo "sing-box")
+          fi
+          echo -e " $(proto_display_name "$p"): [${badge}] | 端口: $(gn "${port:-?}/udp") | 引擎: ${wg_backend} | Peers: ${pcount} | ${ver}"
+          ;;
       esac
-      if [[ $SKIP_SYSTEMD != "1" && -n $port ]] && ! port_in_use_by_system "$port"; then
-        note "   警告: 端口 ${port} 当前未监听!"
+      if [[ $SKIP_SYSTEMD != "1" && -n $port ]]; then
+        listen_ok=0
+        if [[ $p == "wg" ]]; then
+          port_in_use_udp "$port" && listen_ok=1
+        else
+          port_in_use_by_system "$port" && listen_ok=1
+        fi
+        if (( listen_ok == 0 )); then
+          note "   警告: 端口 ${port} 当前未监听!"
+        fi
       fi
     else
       echo -e " $(proto_display_name "$p"): [${badge}]"
@@ -1669,38 +2608,148 @@ wizard_install_anytls() {
   view_anytls
 }
 
+prompt_wg_peer_name() {
+  local def=${1:-peer1}
+  while true; do
+    echo -e "请输入初始设备 / Peer 名称 (1-32 位字母、数字、_ 或 -)"
+    read -r -e -p "(默认：${def})：" input_wg_peer
+    [[ -z $input_wg_peer ]] && input_wg_peer=$def
+    if valid_wg_peer_name "$input_wg_peer"; then
+      echo && hr && echo -e " Peer 名称：$(gn "$input_wg_peer")" && hr && echo
+      return 0
+    fi
+    echo -e "${RED}Peer 名称格式无效，仅支持 1-32 位字母、数字、下划线或短横线。${RESET}"
+  done
+}
+
+prompt_wg_mtu() {
+  local def=${1:-$WG_DEFAULT_MTU}
+  while true; do
+    echo -e "请输入 WireGuard MTU [1280-1500]"
+    read -r -e -p "(默认：${def})：" input_wg_mtu
+    [[ -z $input_wg_mtu ]] && input_wg_mtu=$def
+    if valid_wg_mtu "$input_wg_mtu"; then
+      echo && hr && echo -e " MTU：$(gn "$input_wg_mtu")" && hr && echo
+      return 0
+    fi
+    echo -e "${RED}MTU 必须是 1280-1500 的整数。${RESET}"
+  done
+}
+
+wizard_install_wg() {
+  prompt_port_for wg
+  prompt_wg_peer_name peer1
+  install_wg_core "$input_port" "$input_wg_peer" "$WG_DEFAULT_MTU"
+  view_wg
+}
+
+wg_manage_menu() {
+  proto_installed wg || { echo -e "${RED}WireGuard 尚未安装。${RESET}"; return 1; }
+  while true; do
+    read_wg_server_meta
+    local pcount
+    pcount=$(wg_peer_count)
+    echo && hr
+    echo -e " WireGuard 多设备与参数管理 (${wg_backend}, :${wg_port}/udp, MTU=${wg_mtu}, 设备数=${pcount})"
+    hr
+    echo -e " $(gn "1.") 新增设备 Peer (自动分配下一空闲内网 IP)"
+    echo -e " $(gn "2.") 查看设备列表与配置 / 二维码"
+    echo -e " $(gn "3.") 删除 / 吊销设备 Peer"
+    echo -e " $(gn "4.") 修改监听端口 (${wg_port}/udp)"
+    echo -e " $(gn "5.") 修改 MTU (${wg_mtu})"
+    echo -e " $(gn "0.") 返回"
+    hr
+    read -r -e -p "请输入选项 [0-5]：" wch
+    case "${wch:-0}" in
+      1)
+        local def_name
+        def_name=$(wg_next_auto_peer_name)
+        read -r -e -p "请输入新设备名称 (默认：${def_name})：" new_peer
+        [[ -z $new_peer ]] && new_peer=$def_name
+        if ! valid_wg_peer_name "$new_peer"; then
+          echo -e "${RED}Peer 名称格式无效，仅支持 1-32 位字母、数字、下划线或短横线。${RESET}"
+        elif wg_peer_exists "$new_peer"; then
+          echo -e "${RED}Peer '${new_peer}' 已存在。${RESET}"
+        else
+          wg_add_peer_core "$new_peer"
+          view_wg_peer "$new_peer"
+        fi
+        ;;
+      2)
+        wg_list_peers
+        read -r -e -p "输入要查看详情/二维码的 Peer 名称 (回车查看全部)：" vp
+        if [[ -z $vp ]]; then
+          view_wg
+        elif wg_peer_exists "$vp"; then
+          view_wg_peer "$vp"
+        else
+          echo -e "${RED}Peer '${vp}' 不存在。${RESET}"
+        fi
+        ;;
+      3)
+        wg_list_peers
+        read -r -e -p "请输入要删除吊销的 Peer 名称 (留空取消)：" dp
+        if [[ -n $dp ]]; then
+          if ! valid_wg_peer_name "$dp" || ! wg_peer_exists "$dp"; then
+            echo -e "${RED}Peer '${dp}' 不存在或名称无效。${RESET}"
+          elif (( $(wg_peer_count) <= 1 )); then
+            echo -e "${RED}不能删除最后一个 Peer '${dp}'；请先新增其他 Peer 或卸载 WireGuard。${RESET}"
+          else
+            wg_del_peer_core "$dp"
+          fi
+        fi
+        ;;
+      4)
+        prompt_port_for wg
+        wg_update_port "$input_port"
+        ;;
+      5)
+        prompt_wg_mtu "$wg_mtu"
+        wg_update_mtu "$input_wg_mtu"
+        ;;
+      0) return 0 ;;
+      *) echo "输入错误，请输入 0-5。" ;;
+    esac
+  done
+}
+
 wizard_install_all() {
-  info "开始一键安装全部 4 个隔离协议..."
+  info "开始一键安装全部 5 个隔离协议..."
   wizard_install_ss
   wizard_install_socks
   wizard_install_snell
   wizard_install_anytls
-  info "全部 4 个协议部署完成！"
+  wizard_install_wg
+  info "全部 5 个协议部署完成！"
 }
 
 select_proto_menu() {
   local prompt_title=$1 include_all=${2:-1}
+  SELECTED_PROTO=""
   echo && hr && echo -e "$prompt_title"
   echo -e " $(gn "1.") Shadowsocks / SS2022"
   echo -e " $(gn "2.") SOCKS5"
   echo -e " $(gn "3.") Snell"
   echo -e " $(gn "4.") AnyTLS"
-  [[ $include_all == "1" ]] && echo -e " $(gn "5.") 全部已安装协议"
+  echo -e " $(gn "5.") WireGuard"
+  [[ $include_all == "1" ]] && echo -e " $(gn "6.") 全部已安装协议"
   hr
   read -r -e -p "(默认：取消)：" sel
   case "${sel:-}" in
-    1) printf 'ss' ;;
-    2) printf 'socks' ;;
-    3) printf 'snell' ;;
-    4) printf 'anytls' ;;
-    5) [[ $include_all == "1" ]] && printf 'all' || printf '' ;;
-    *) printf '' ;;
+    1) SELECTED_PROTO='ss' ;;
+    2) SELECTED_PROTO='socks' ;;
+    3) SELECTED_PROTO='snell' ;;
+    4) SELECTED_PROTO='anytls' ;;
+    5) SELECTED_PROTO='wg' ;;
+    6) [[ $include_all == "1" ]] && SELECTED_PROTO='all' || SELECTED_PROTO='' ;;
+    *) SELECTED_PROTO='' ;;
   esac
 }
 
 config_menu() {
   local target
-  target=$(select_proto_menu "请选择要修改配置的协议：" 0)
+  select_proto_menu "请选择要修改配置的协议：" 0
+  target=$SELECTED_PROTO
   [[ -n $target ]] || { echo "已取消..."; return 0; }
   proto_installed "$target" || { echo -e "${RED}$(proto_display_name "$target") 尚未安装。${RESET}"; return 1; }
   case "$target" in
@@ -1778,12 +2827,30 @@ config_menu() {
         *) echo "已取消..." ;;
       esac
       ;;
+    wg)
+      read_wg_server_meta
+      echo && hr
+      echo -e " $(gn "1.") 修改 监听端口 (${wg_port}/udp)"
+      echo -e " $(gn "2.") 修改 MTU (${wg_mtu})"
+      echo -e " $(gn "3.") 多设备 Peer 管理 (新增 / 查看 / 删除)"
+      echo -e " $(gn "4.") 重新部署 WireGuard"
+      hr
+      read -r -e -p "(默认：取消)：" ch
+      case "${ch:-}" in
+        1) prompt_port_for wg; wg_update_port "$input_port" ;;
+        2) prompt_wg_mtu "$wg_mtu"; wg_update_mtu "$input_wg_mtu" ;;
+        3) wg_manage_menu ;;
+        4) wizard_install_wg ;;
+        *) echo "已取消..." ;;
+      esac
+      ;;
   esac
 }
 
 menu_uninstall() {
   local target
-  target=$(select_proto_menu "请选择要卸载的协议：" 1)
+  select_proto_menu "请选择要卸载的协议：" 1
+  target=$SELECTED_PROTO
   [[ -n $target ]] || { echo "已取消..."; return 0; }
   if [[ $target == "all" ]]; then
     uninstall_all
@@ -1794,7 +2861,8 @@ menu_uninstall() {
 
 menu_svc() {
   local action=$1 target
-  target=$(select_proto_menu "请选择要 ${action} 的服务：" 1)
+  select_proto_menu "请选择要 ${action} 的服务：" 1
+  target=$SELECTED_PROTO
   [[ -n $target ]] || { echo "已取消..."; return 0; }
   if [[ $target == "all" ]]; then
     svc_action_all "$action"
@@ -1805,7 +2873,8 @@ menu_svc() {
 
 menu_view() {
   local target
-  target=$(select_proto_menu "请选择要查看配置的协议：" 1)
+  select_proto_menu "请选择要查看配置的协议：" 1
+  target=$SELECTED_PROTO
   [[ -n $target ]] || { echo "已取消..."; return 0; }
   view_all "$target"
 }
@@ -1832,6 +2901,12 @@ banner_detail() {
       local s; s=$(json_read_str "$ANYTLS_CFG" '.inbounds[0].tls.server_name // empty' 'server_name')
       printf ' (:%s %s)' "${port:-?}" "${s:-?}"
       ;;
+    wg)
+      local b cnt
+      b=$(wg_installed_backend)
+      cnt=$(wg_peer_count)
+      printf ' (%s :%s/udp peers:%s)' "${b:-?}" "${port:-?}" "${cnt:-0}"
+      ;;
   esac
 }
 
@@ -1844,6 +2919,7 @@ start_menu() {
  SOCKS5 (强制认证)    : [$(status_badge socks)]$(banner_detail socks)
  Snell                : [$(status_badge snell)]$(banner_detail snell)
  AnyTLS               : [$(status_badge anytls)]$(banner_detail anytls)
+ WireGuard (双引擎)   : [$(status_badge wg)]$(banner_detail wg)
 ========================================
  $(gn " 0.") 更新脚本
 ==================安装==================
@@ -1851,37 +2927,41 @@ start_menu() {
  $(gn " 2.") 安装 SOCKS5 (强制用户名密码认证)
  $(gn " 3.") 安装 Snell (默认 v6，可选 v5)
  $(gn " 4.") 安装 AnyTLS (sing-box 内核)
- $(gn " 5.") 一键安装全部 4 协议
+ $(gn " 5.") 安装 WireGuard (自动内核优先 + 静态回退)
+ $(gn " 6.") 一键安装全部 5 协议
 ==================管理==================
- $(gn " 6.") 更新已安装组件内核
- $(gn " 7.") 卸载协议 (单个或全部)
- $(gn " 8.") 启动服务 (单个或全部)
- $(gn " 9.") 停止服务 (单个或全部)
- $(gn "10.") 重启服务 (单个或全部)
- $(gn "11.") 修改配置 (按协议)
- $(gn "12.") 查看配置与客户端分享链接
- $(gn "13.") 查看运行状态与监听端口
+ $(gn " 7.") 更新已安装组件内核
+ $(gn " 8.") 卸载协议 (单个或全部)
+ $(gn " 9.") 启动服务 (单个或全部)
+ $(gn "10.") 停止服务 (单个或全部)
+ $(gn "11.") 重启服务 (单个或全部)
+ $(gn "12.") 修改配置 (按协议)
+ $(gn "13.") 查看配置与客户端分享链接
+ $(gn "14.") 查看运行状态与监听端口
+ $(gn "15.") WireGuard 多设备 Peer 管理
 ========================================
  $(gn "00.") 退出脚本
 ========================================" && echo
-    read -r -e -p " 请输入数字 [0-13] (退出输入 00)：" num
+    read -r -e -p " 请输入数字 [0-15] (退出输入 00)：" num
     case "$num" in
       0) update_sh ;;
       1) wizard_install_ss ;;
       2) wizard_install_socks ;;
       3) wizard_install_snell ;;
       4) wizard_install_anytls ;;
-      5) wizard_install_all ;;
-      6) do_update_all ;;
-      7) menu_uninstall ;;
-      8) menu_svc start ;;
-      9) menu_svc stop ;;
-      10) menu_svc restart ;;
-      11) config_menu ;;
-      12) menu_view ;;
-      13) view_status ;;
+      5) wizard_install_wg ;;
+      6) wizard_install_all ;;
+      7) do_update_all ;;
+      8) menu_uninstall ;;
+      9) menu_svc start ;;
+      10) menu_svc stop ;;
+      11) menu_svc restart ;;
+      12) config_menu ;;
+      13) menu_view ;;
+      14) view_status ;;
+      15) wg_manage_menu ;;
       00) exit 0 ;;
-      *) echo "请输入正确数字 [0-13] (退出输入 00)" ;;
+      *) echo "请输入正确数字 [0-15] (退出输入 00)" ;;
     esac
     echo && echo -n " 按回车键返回主菜单..." && read -r
     clear 2>/dev/null || true
@@ -1893,7 +2973,7 @@ start_menu() {
 # ==========================================================
 show_help() {
   cat <<EOF
-ss-rust.sh v${SH_VER} - 多协议代理一键管理脚本 (SS/SS2022, SOCKS5, Snell, AnyTLS)
+ss-rust.sh v${SH_VER} - 多协议代理一键管理脚本 (SS/SS2022, SOCKS5, Snell, AnyTLS, WireGuard)
 
 用法:
   ./ss-rust.sh                              交互式主菜单
@@ -1903,10 +2983,14 @@ ss-rust.sh v${SH_VER} - 多协议代理一键管理脚本 (SS/SS2022, SOCKS5, Sn
   ./ss-rust.sh socks [port] [user] [pass]   非交互安装 SOCKS5 (强制 RFC 1929 认证；省略账密自动生成)
   ./ss-rust.sh snell [port] [psk] [version] 非交互安装 Snell (version: 6 或 5，默认 6)
   ./ss-rust.sh anytls [port] [pass] [sni]   非交互安装 AnyTLS (默认 10 年自签证书，SNI 默认 www.bing.com)
-  ./ss-rust.sh view [ss|socks|snell|anytls|all]
+  ./ss-rust.sh wg [port] [peer_name] [mtu]  非交互安装 WireGuard (默认端口 51820/udp, peer1, MTU 1280)
+  ./ss-rust.sh wg-add [peer_name]           新增 WireGuard Peer (省略名称自动编号 peer2/peer3...) 并打印配置
+  ./ss-rust.sh wg-del <peer_name>           删除并吊销指定 WireGuard Peer (至少保留 1 个)
+  ./ss-rust.sh wg-list                      列出所有 WireGuard Peers 及内网 IP / .conf 路径
+  ./ss-rust.sh view [ss|socks|snell|anytls|wg|all] [peer_name]
                                             查看已安装配置与分享链接 (默认 all)
   ./ss-rust.sh status                       查看所有协议运行状态与监听端口
-  ./ss-rust.sh uninstall [ss|socks|snell|anytls|all]
+  ./ss-rust.sh uninstall [ss|socks|snell|anytls|wg|all]
                                             卸载指定或全部协议 (默认 all)
   ./ss-rust.sh -h | --help | help           显示此帮助
 
@@ -1914,10 +2998,11 @@ Shadowsocks 支持加密 (6 种):
   aes-128-gcm, aes-256-gcm (默认), chacha20-ietf-poly1305,
   2022-blake3-aes-128-gcm, 2022-blake3-aes-256-gcm, 2022-blake3-chacha20-poly1305
 
-沙箱测试环境变量:
+沙箱与 WireGuard 环境变量:
   SS_RUST_CFGDIR, SS_RUST_BINDIR, SS_RUST_UNITDIR,
   SS_RUST_SKIP_SYSTEMD=1, SS_RUST_SKIP_FIREWALL=1,
-  SS_RUST_PUBLIC_IPV4, SS_RUST_PUBLIC_IPV6
+  SS_RUST_PUBLIC_IPV4, SS_RUST_PUBLIC_IPV6,
+  SS_RUST_WG_BACKEND (auto|kernel|userspace), SS_RUST_WG_SYSCONFDIR
 EOF
 }
 
@@ -1969,17 +3054,38 @@ if [[ $# -gt 0 ]]; then
       install_anytls_core "$an_port" "${2:-}" "${3:-www.bing.com}"
       view_anytls
       ;;
+    wg)
+      wg_cli_port=$(choose_cli_port wg "${1:-}")
+      wg_cli_peer=${2:-}
+      wg_cli_mtu=${3:-$WG_DEFAULT_MTU}
+      install_wg_core "$wg_cli_port" "${wg_cli_peer:-peer1}" "$wg_cli_mtu"
+      if [[ -n $wg_cli_peer ]] && wg_peer_exists "$wg_cli_peer"; then
+        view_wg "$wg_cli_peer"
+      else
+        view_wg
+      fi
+      ;;
+    wg-add)
+      wg_add_peer_core "${1:-}"
+      view_wg_peer "$WG_LAST_ADDED_PEER"
+      ;;
+    wg-del)
+      wg_del_peer_core "${1:-}"
+      ;;
+    wg-list)
+      wg_list_peers
+      ;;
     view)
-      view_all "${1:-all}"
+      view_all "${1:-all}" "${2:-}"
       ;;
     status)
       view_status
       ;;
     uninstall)
       case "${1:-all}" in
-        ss|socks|snell|anytls) uninstall_proto "$1" ;;
+        ss|socks|snell|anytls|wg) uninstall_proto "$1" ;;
         all) uninstall_all ;;
-        *) die "未知卸载目标: ${1} (可选: ss|socks|snell|anytls|all)" ;;
+        *) die "未知卸载目标: ${1} (可选: ss|socks|snell|anytls|wg|all)" ;;
       esac
       ;;
     *)
