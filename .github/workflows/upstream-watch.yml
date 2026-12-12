@@ -1,0 +1,120 @@
+name: Upstream Watch
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run upstream version & compatibility check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/check-upstream.py --apply --report /tmp/upstream-report.json
+          if ! git diff --quiet -- ss-rust.sh; then
+            bash -n ss-rust.sh
+          fi
+
+      - name: Create or update PR for safe fallback updates
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet; then
+            echo "No fallback file updates to propose."
+            exit 0
+          fi
+
+          SUMMARY=$(python3 - <<'PY'
+          import json
+          with open('/tmp/upstream-report.json', encoding='utf-8') as f:
+              r = json.load(f)
+          parts = [f"{u['name']} {u['from']} -> {u['to']}" for u in r.get('updated_components', [])]
+          print(', '.join(parts))
+          PY
+          )
+
+          BODY=$(python3 - <<'PY'
+          import json
+          with open('/tmp/upstream-report.json', encoding='utf-8') as f:
+              r = json.load(f)
+          lines = ["Automated daily upstream check detected new compatible release(s):", ""]
+          for u in r.get("updated_components", []):
+              lines.append(f"- **{u['name']}**: `{u['from']}` -> `{u['to']}` ({u['url']})")
+          lines.extend(["", "Verified:", "- `bash -n ss-rust.sh`", "- Release asset availability / SHA-256 / `sing-box check -c` smoke tests"])
+          print("\n".join(lines))
+          PY
+          )
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          BRANCH="chore/upstream-sync"
+          git checkout -B "$BRANCH"
+          git add ss-rust.sh README.md
+          git commit -m "chore(upstream): sync fallback versions (${SUMMARY})"
+          git push --force-with-lease origin "$BRANCH"
+
+          EXISTING_PR=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [[ -n "$EXISTING_PR" ]]; then
+            gh pr edit "$EXISTING_PR" \
+              --title "chore(upstream): sync fallback versions (${SUMMARY})" \
+              --body "$BODY"
+          else
+            gh pr create \
+              --base master \
+              --head "$BRANCH" \
+              --title "chore(upstream): sync fallback versions (${SUMMARY})" \
+              --body "$BODY"
+          fi
+
+      - name: Open issues for breaking or advisory alerts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh label create "upstream-alert" --color "d93f0b" --description "Automated upstream release alert" --force 2>/dev/null || true
+          gh label create "breaking" --color "b60205" --description "Potential breaking upstream change" --force 2>/dev/null || true
+          gh label create "advisory" --color "0e8a16" --description "Advisory upstream release notice" --force 2>/dev/null || true
+
+          python3 - <<'PY'
+          import json
+          import subprocess
+
+          with open('/tmp/upstream-report.json', encoding='utf-8') as f:
+              report = json.load(f)
+
+          open_titles_raw = subprocess.check_output(
+              ['gh', 'issue', 'list', '--state', 'open', '--limit', '100', '--json', 'title'],
+              text=True,
+          )
+          open_titles = {item['title'] for item in json.loads(open_titles_raw)}
+
+          alerts = [
+              ('upstream-alert,breaking', a) for a in report.get('breaking_alerts', [])
+          ] + [
+              ('upstream-alert,advisory', a) for a in report.get('advisory_alerts', [])
+          ]
+
+          for labels, alert in alerts:
+              title = alert['title']
+              if title in open_titles:
+                  print(f"Issue already open, skipping: {title}")
+                  continue
+              subprocess.run(
+                  ['gh', 'issue', 'create', '--title', title, '--body', alert['body'], '--label', labels],
+                  check=True,
+              )
+              open_titles.add(title)
+          PY

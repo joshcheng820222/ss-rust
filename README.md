@@ -1,4 +1,4 @@
-# ss-rust.sh (v2.1.1 Multi-Protocol Installer)
+# ss-rust.sh (v2.2.0 Multi-Protocol Installer)
 
 Production-oriented one-click installer and lifecycle manager for **5 isolated, coexisting proxy & VPN protocols** on Debian and Ubuntu (`x86_64` / `aarch64`), powered by musl / static binaries that work regardless of host `glibc` version (avoiding `GLIBC_2.38 not found` errors on Debian 12 and older systems).
 
@@ -36,14 +36,15 @@ chmod +x ss-rust.sh
 ```
 
 Interactive capabilities:
-- Live status banner showing install/running state, port, and cipher/version/SNI/backend & peer count for all 5 protocols
-- Install any single protocol (`1`-`5`) or all 5 at once (`6`) — WireGuard wizard prompts for UDP port (default `51820`) and initial peer name (default `peer1`), and uses `MTU = 1280` automatically without prompting
-- Update binaries for installed protocols without losing configuration (`7`)
+- Live status banner showing install/running state, port, and cipher/version/SNI/backend & peer count for all 5 protocols, plus a third-party/legacy conflict indicator
+- Install any single protocol (`1`-`5`) or all 5 at once (`6`) — WireGuard wizard prompts for UDP port (default `51820`) and initial peer name (default `peer1`), and uses `MTU = 1280` automatically without prompting; interactive wizards also prompt to clean up conflicting legacy/third-party implementations of the same protocol before installing
+- Check upstream versions & update binaries transactionally with automatic rollback (`7`) — compares installed vs. latest versions across all protocols + `ss-rust.sh` itself, supports updating all or individual components (or `--force`) without losing configuration
 - Uninstall individually or all at once (`8`)
 - Start / stop / restart individually or all at once (`9`-`11`)
 - Modify port, credentials, cipher, TFO, Snell version (`v5`/`v6`), AnyTLS SNI/TLS cert mode, or WireGuard port / MTU (`1280`-`1500`) & peer management (`12`)
 - View full configuration & client share outputs (`13`) and active listener status (`14`)
 - Dedicated WireGuard multi-peer submenu (`15`): add peer, list peers & view `.conf`/QR code, revoke/delete peer, change port, change MTU
+- Detect & safely uninstall third-party or legacy proxy protocols (`16`): lists conflicting/other services, ports, binaries, configs, and `apt` packages with two-step confirmation
 
 ### Non-Interactive One-Click CLI
 
@@ -82,9 +83,13 @@ Interactive capabilities:
 ./ss-rust.sh wg-list           # table of all peers (IPv4, IPv6, PublicKey, .conf path)
 ./ss-rust.sh wg-del iphone     # revokes peer (cannot delete the last remaining peer)
 
-# Inspect & manage
+# Inspect, update & manage
 ./ss-rust.sh view [ss|socks|snell|anytls|wg|all] [peer_name]
 ./ss-rust.sh status
+./ss-rust.sh detect
+./ss-rust.sh clean-legacy [id|all] [--yes]
+./ss-rust.sh check-update
+./ss-rust.sh update [ss|socks|snell|anytls|wg|self|all] [--force]
 ./ss-rust.sh uninstall [ss|socks|snell|anytls|wg|all]
 ./ss-rust.sh --help
 ```
@@ -117,15 +122,15 @@ Interactive capabilities:
 
 ### 3. Snell (v6 / v5)
 
-- Downloads official `snell-server`:
-  - **v6** (`v6.0.0`, default): `https://dl.nssurge.com/snell/snell-server-v6.0.0-linux-{amd64,aarch64}.zip` (automatically ensures `unzip` and `libstdc++6` are present on Debian/Ubuntu). Writes `listen = 0.0.0.0:<port>,[::]:<port>` when IPv6 is enabled (or `0.0.0.0:<port>` on IPv4-only hosts), `mode = default`, `dns-ip-preference = default`.
-  - **v5** (`v5.0.1`, optional): `https://dl.nssurge.com/snell/snell-server-v5.0.1-linux-{amd64,aarch64}.zip` for Surge 5 compatibility (`listen = ::0:<port>` + `ipv6 = true`, or `0.0.0.0:<port>` + `ipv6 = false`).
+- Downloads official `snell-server` (resolving the latest release dynamically via Surge Knowledge Base + HTTP `HEAD` verification, with pinned fallbacks):
+  - **v6** (fallback `v6.0.0` default): `https://dl.nssurge.com/snell/snell-server-v6.0.0-linux-{amd64,aarch64}.zip` (automatically ensures `unzip` and `libstdc++6` are present on Debian/Ubuntu). Writes `listen = 0.0.0.0:<port>,[::]:<port>` when IPv6 is enabled (or `0.0.0.0:<port>` on IPv4-only hosts), `mode = default`, `dns-ip-preference = default`.
+  - **v5** (fallback `v5.0.1` optional): `https://dl.nssurge.com/snell/snell-server-v5.0.1-linux-{amd64,aarch64}.zip` for Surge 5 compatibility (`listen = ::0:<port>` + `ipv6 = true`, or `0.0.0.0:<port>` + `ipv6 = false`).
 - Supports 12-255 char manual PSK or auto-generated 32-char alphanumeric PSK.
 - **Outputs**: Surge `snell` proxy lines (IPv4 & IPv6, `reuse=true, tfo=true`).
 
 ### 4. AnyTLS
 
-- Downloads official `SagerNet/sing-box` Linux release (fallback `v1.14.8`, verified against release SHA-256 when available) and installs it strictly as `/usr/local/bin/ss-rust-anytls` so it never conflicts with a system `sing-box` binary.
+- Downloads official `SagerNet/sing-box` Linux release (fallback `v1.14.9`, with GitHub redirect rate-limit fallback and release SHA-256 verification when available) and installs it strictly as `/usr/local/bin/ss-rust-anytls` so it never conflicts with a system `sing-box` binary.
 - Zero-domain default generates a **10-year self-signed ECDSA P-256 certificate** (`/etc/ss-rust/anytls.crt` & `/etc/ss-rust/anytls.key`) for the configured SNI (default `www.bing.com`) and computes its 64-char lowercase SHA-256 DER fingerprint. Interactive mode also supports pointing to custom certificate & key paths (`insecure=0` / `skip-cert-verify=false`).
 - Validates every generated `/etc/ss-rust/anytls.json` with `ss-rust-anytls check -c` before starting systemd.
 - **Outputs**: `anytls://` share URIs, Surge line with `server-cert-fingerprint-sha256=<fp>` (MITM-safe pinning for self-signed certs), Surge `skip-cert-verify` fallback line, Clash (Mihomo) YAML snippet, and `sing-box` outbound JSON snippet.
@@ -187,6 +192,40 @@ For automated testing without modifying live host state:
 | `SS_RUST_PUBLIC_IPV6` | *(auto-detected)* | Override public IPv6 in generated share output |
 | `SS_RUST_WG_BACKEND` | `auto` | Force WireGuard backend (`auto`, `kernel`, or `userspace`) |
 | `SS_RUST_WG_SYSCONFDIR` | `/etc/wireguard` | Override kernel WireGuard config directory (`wg-ssrust.conf`) |
+| `SS_RUST_OFFLINE_FALLBACK` | `0` | Set `1` to skip online upstream lookups and use pinned fallback versions |
+| `SS_RUST_UPSTREAM_TIMEOUT` | `12` | Timeout in seconds for upstream version API / web checks |
+| `SS_RUST_LEGACY_ROOT` | *(empty)* | Prefix root path for testing third-party/legacy protocol detection & cleanup safely |
+
+---
+
+## Third-Party / Legacy Protocol Detection & Cleanup
+
+`ss-rust.sh` detects non-script-managed / legacy installations across both the 5 supported protocol families and common mainstream proxies before they conflict or leave orphan listeners behind:
+
+- **Same 5 protocol families**:
+  - Shadowsocks: `shadowsocks-libev`, third-party `shadowsocks-rust` / `ssserver`, legacy non-symlink `/usr/local/bin/ss-rust`, `go-shadowsocks2` / `shadowsocks-go` / `shadowsocksr`
+  - SOCKS5: `danted` (`dante-server`), `gost`, `microsocks`, `3proxy`
+  - Snell: third-party `snell.service` / `snell-server.service` / `/etc/snell*` / `/usr/local/snell` / `/opt/snell`
+  - AnyTLS / sing-box: standalone `anytls-server` / `anytls-rs` and system/third-party `sing-box`
+  - WireGuard: non-`wg-ssrust` interfaces (`wg0.conf`, `wg-quick@*.service`, `awg-quick@*.service`) without touching `wireguard-tools`
+- **Common mainstream proxies & panels**: `xray`, `v2ray`, `hysteria` (`hy2`), `tuic`, `trojan` / `trojan-go`, `x-ui` / `3x-ui`, and `mihomo` / `clash`.
+- **Safety guarantees**:
+  - Strict exclusion of `ss-rust.sh`-managed units, `/etc/ss-rust`, `/etc/wireguard/wg-ssrust.conf`, active shared binaries (`ssservice`, `snell-server`, `ss-rust-anytls`), system directories (`/etc`, `/usr/local/bin`, `/etc/wireguard`, `/lib/systemd/system`), and `dpkg`-owned binaries (removed only via `apt-get purge`).
+  - Interactive removal previews all actions and requires typing `yes`; non-interactive `./ss-rust.sh clean-legacy <id|all> --yes` refuses to delete anything without explicit `--yes`.
+
+---
+
+## Upstream Tracking & Safe Updates
+
+- **Dynamic Upstream Resolution**:
+  - `shadowsocks-rust` (`ss` / `socks`) and `SagerNet/sing-box` (`anytls` / userspace `wg`) resolve latest tags via GitHub API, automatically fall back to rate-limit-free GitHub `/releases/latest` HTTP redirects when API calls are throttled, and fall back to pinned defaults if offline.
+  - `snell-server` (`v6` / `v5`) queries Surge's official Knowledge Base and verifies `dl.nssurge.com` archive availability via HTTP `HEAD` before installing or upgrading, while alerting if a new major Snell version (`v7+`) appears upstream.
+  - Kernel WireGuard upgrades `wireguard-tools` via `apt-get install --only-upgrade` when newer candidate packages exist.
+- **Transactional Upgrades with Rollback**:
+  - New binaries are staged, SHA-256 verified (where published), and executable-tested (`--version` / `-v` / `version`) before touching installed paths; `sing-box` upgrades also pre-validate existing `/etc/ss-rust/anytls.json` and `/etc/ss-rust/wg/wg-singbox.json` via `check -c` prior to swap.
+  - If post-swap systemd startup or port listening fails, the previous binary is automatically restored and services are restarted.
+- **Repository Daily Upstream Monitor**:
+  - [upstream-watch.yml](.github/workflows/upstream-watch.yml) runs [check-upstream.py](scripts/check-upstream.py) daily at `02:00 UTC` (and on manual dispatch), smoke-tests `sing-box check -c` against AnyTLS & WireGuard JSON templates, opens/updates a PR when compatible fallback versions bump, and opens GitHub Issues on breaking schema failures, new Snell major releases, or `anytls/anytls-go` upstream advisories.
 
 ---
 
