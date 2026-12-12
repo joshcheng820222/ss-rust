@@ -3,7 +3,7 @@
 # 基于 musl / 静态编译二进制，兼容各类 Debian / Ubuntu 发行版，无需高版本 glibc。
 set -euo pipefail
 
-SH_VER="2.2.0"
+SH_VER="2.2.1"
 SELF_URL="https://raw.githubusercontent.com/joshcheng820222/ss-rust/master/ss-rust.sh"
 
 # ---------- 可通过环境变量覆盖，便于沙箱化自动化测试 ----------
@@ -3857,7 +3857,7 @@ legacy_is_managed_unit() {
 }
 
 legacy_path_safe_to_delete() {
-  local full=$1 rel norm_cfg
+  local full=$1 allow_legacy_ss_cfg=${2:-0} rel norm_cfg
   [[ -n $full ]] || return 1
   while [[ $full != "/" && $full == */ ]]; do
     full=${full%/}
@@ -3881,14 +3881,25 @@ legacy_path_safe_to_delete() {
     "/lib"|"/lib/systemd"|"/lib/systemd/system"|"/usr/lib"|"/usr/lib/systemd"|"/usr/lib/systemd/system"|"/tmp")
       return 1
       ;;
-    /etc/ss-rust|/etc/ss-rust/*)
+    /etc/ss-rust)
       return 1
+      ;;
+    /etc/ss-rust/*)
+      if [[ $allow_legacy_ss_cfg == "1" ]] && ! proto_installed ss && [[ $rel == "/etc/ss-rust/config.json" ]]; then
+        :
+      else
+        return 1
+      fi
       ;;
   esac
 
   norm_cfg=${CFGDIR%/}
   if [[ -n $norm_cfg && ( $full == "$norm_cfg" || $full == "${norm_cfg}/"* ) ]]; then
-    return 1
+    if [[ $allow_legacy_ss_cfg == "1" ]] && ! proto_installed ss && [[ $full == "${norm_cfg}/config.json" ]]; then
+      :
+    else
+      return 1
+    fi
   fi
   if [[ $full == "$WG_KERNEL_CFG" || $rel == "/etc/wireguard/${WG_IFACE}.conf" ]]; then
     return 1
@@ -4230,8 +4241,8 @@ scan_legacy_protocols() {
       if [[ -n $leg_ufile && -r $leg_ufile ]]; then
         leg_exec=$(sed -nE 's/^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*-?//p' "$leg_ufile" | head -n1 || true)
       fi
-      # 若单元执行旧版 ss-rust 二进制（而非本脚本 ssserver -c /etc/ss-rust/config.json），才认定为旧版 ss-rust
-      if [[ $leg_exec == *"/ss-rust "* || $leg_exec == *"/ss-rust" ]] || [[ -n $leg_bins ]]; then
+      # 若单元执行旧版 ss-rust 二进制（而非本脚本 ssserver / ssservice），才认定为旧版 ss-rust
+      if [[ $leg_exec == *"/ss-rust "* || $leg_exec == *"/ss-rust" ]] || [[ -n $leg_bins && $leg_exec != *"/ssserver "* && $leg_exec != *"/ssservice "* ]]; then
         leg_units="$SS_UNIT_NAME"
         leg_src="systemd"
         if legacy_unit_active "$SS_UNIT_NAME"; then
@@ -4245,9 +4256,20 @@ scan_legacy_protocols() {
       if [[ -e $leg_bak ]] && legacy_path_safe_to_delete "$leg_bak"; then
         leg_bins=$(legacy_pipe_append_unique "$leg_bins" "$leg_bak")
       fi
-      local leg_cfg_cand
+      local leg_cfg_cand leg_exec_cfg=""
+      if [[ $leg_exec != *"/ssserver "* && $leg_exec != *"/ssservice "* ]]; then
+        if [[ -n $leg_exec ]]; then
+          leg_exec_cfg=$(printf '%s\n' "$leg_exec" | sed -nE 's/.*[[:space:]](-c|--config|-config)[[:space:]]+([^[:space:]]+).*/\2/p' | head -n1 || true)
+          if [[ $leg_exec_cfg == /* ]]; then
+            leg_cfg_cand=$(legacy_path "$leg_exec_cfg")
+            [[ -e $leg_cfg_cand ]] && legacy_path_safe_to_delete "$leg_cfg_cand" 1 && leg_cfgs=$(legacy_pipe_append_unique "$leg_cfgs" "$leg_cfg_cand")
+          fi
+        fi
+        leg_cfg_cand=$(legacy_path "/etc/ss-rust/config.json")
+        [[ -e $leg_cfg_cand ]] && legacy_path_safe_to_delete "$leg_cfg_cand" 1 && leg_cfgs=$(legacy_pipe_append_unique "$leg_cfgs" "$leg_cfg_cand")
+      fi
       leg_cfg_cand=$(legacy_path "/etc/ss-rust.json")
-      [[ -e $leg_cfg_cand ]] && legacy_path_safe_to_delete "$leg_cfg_cand" && leg_cfgs=$(legacy_pipe_append_unique "$leg_cfgs" "$leg_cfg_cand")
+      [[ -e $leg_cfg_cand ]] && legacy_path_safe_to_delete "$leg_cfg_cand" 1 && leg_cfgs=$(legacy_pipe_append_unique "$leg_cfgs" "$leg_cfg_cand")
       if [[ $leg_state == "运行中" ]]; then
         leg_ports=$(legacy_live_ports_for_unit "$leg_units")
       fi
@@ -4473,16 +4495,26 @@ print_legacy_inventory() {
 }
 
 uninstall_legacy_index() {
-  local idx=$1 u pkg path
+  local idx=$1 u pkg path allow_legacy_ss=0
   local units=${LEGACY_UNITS[$idx]}
   local pkgs=${LEGACY_PKGS[$idx]}
   local bins=${LEGACY_BINS[$idx]}
   local cfgs=${LEGACY_CFGS[$idx]}
 
+  if [[ ${LEGACY_IDS[$idx]} == "ss-rust-legacy" ]] && ! proto_installed ss; then
+    allow_legacy_ss=1
+  fi
+
   for u in $units; do
-    legacy_is_managed_unit "$u" && continue
+    if legacy_is_managed_unit "$u"; then
+      if ! { (( allow_legacy_ss == 1 )) && [[ $u == "$SS_UNIT_NAME" ]]; }; then
+        continue
+      fi
+    fi
     if [[ -z $LEGACY_ROOT && $SKIP_SYSTEMD != "1" ]]; then
-      systemctl disable --now "$u" >/dev/null 2>&1 || true
+      systemctl stop "$u" >/dev/null 2>&1 || true
+      systemctl disable "$u" >/dev/null 2>&1 || true
+      systemctl reset-failed "$u" >/dev/null 2>&1 || true
       if [[ $u =~ ^wg-quick@(.+)\.service$ ]]; then
         local wg_if=${BASH_REMATCH[1]}
         if [[ $wg_if != "$WG_IFACE" ]]; then
@@ -4516,13 +4548,18 @@ uninstall_legacy_index() {
   done
   for path in $cfgs; do
     [[ -n $path ]] || continue
-    if legacy_path_safe_to_delete "$path"; then
+    if legacy_path_safe_to_delete "$path" "$allow_legacy_ss"; then
       rm -rf -- "$path"
     else
       note "跳过受保护路径: ${path}"
     fi
   done
   unset IFS
+
+  if (( allow_legacy_ss == 1 )); then
+    rmdir "$(legacy_path "/etc/ss-rust")" 2>/dev/null || true
+    [[ -n $CFGDIR ]] && rmdir "$CFGDIR" 2>/dev/null || true
+  fi
 
   if [[ -z $LEGACY_ROOT && $SKIP_SYSTEMD != "1" ]] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
