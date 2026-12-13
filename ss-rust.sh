@@ -806,11 +806,37 @@ unit_path_for() {
   printf '%s/%s' "$UNITDIR" "$(unit_name_for "$1")"
 }
 
+systemd_exec_first_token() {
+  local ufile=$1 raw="" tok=""
+  [[ -f $ufile && -r $ufile ]] || return 1
+  raw=$(sed -nE 's/^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*//p' "$ufile" | head -n1 || true)
+  raw=$(printf '%s' "$raw" | sed -E 's/^[@:+!-]+[[:space:]]*//')
+  [[ -n $raw ]] || return 1
+  if [[ $raw == \"* ]]; then
+    tok=${raw#\"}
+    tok=${tok%%\"*}
+  elif [[ $raw == \'* ]]; then
+    tok=${raw#\'}
+    tok=${tok%%\'*}
+  else
+    tok=${raw%%[[:space:]]*}
+  fi
+  [[ -n $tok ]] || return 1
+  printf '%s' "$tok"
+}
+
+ss_exec_token_is_managed() {
+  local tok=${1:-} base=""
+  [[ -n $tok ]] || return 1
+  base=$(basename -- "$tok" 2>/dev/null || printf '%s' "$tok")
+  [[ $base == "ssserver" || $base == "ssservice" ]]
+}
+
 ss_unit_is_managed() {
   [[ -f $SS_UNIT ]] || return 1
-  local exec_line
-  exec_line=$(sed -nE 's/^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*-?//p' "$SS_UNIT" | head -n1 || true)
-  [[ $exec_line == *"/ssserver "* || $exec_line == *"/ssservice "* || $exec_line == "ssserver "* || $exec_line == "ssservice "* ]]
+  local exec_tok=""
+  exec_tok=$(systemd_exec_first_token "$SS_UNIT" 2>/dev/null || true)
+  ss_exec_token_is_managed "$exec_tok"
 }
 
 proto_installed() {
@@ -1244,7 +1270,7 @@ resolve_snell_latest() {
   arch=$(arch_snell)
   resolve_snell_kb
 
-  local url_cands="" text_cands="" all_cands="" cand resolved="" src="fallback"
+  local url_cands="" text_cands="" kb_cands="" all_cands="" cand resolved="" src="fallback"
   if [[ -n $CACHED_SNELL_KB_HTML ]]; then
     url_cands=$(printf '%s' "$CACHED_SNELL_KB_HTML" \
       | grep -oE "https://dl\.nssurge\.com/snell/snell-server-v${major}\.[0-9]+\.[0-9]+-linux-" 2>/dev/null \
@@ -1253,7 +1279,11 @@ resolve_snell_latest() {
       | grep -oE "\bv${major}\.[0-9]+\.[0-9]+\b" 2>/dev/null || true)
   fi
 
-  all_cands=$(printf '%s\n%s\n%s\n' "$url_cands" "$text_cands" "$fallback" \
+  kb_cands=$(printf '%s\n%s\n' "$url_cands" "$text_cands" \
+    | grep -E "^v${major}\.[0-9]+\.[0-9]+$" 2>/dev/null \
+    | sort -Vu -r || true)
+
+  all_cands=$(printf '%s\n%s\n' "$kb_cands" "$fallback" \
     | grep -E "^v${major}\.[0-9]+\.[0-9]+$" 2>/dev/null \
     | sort -Vu -r | head -n 8 || true)
 
@@ -1261,7 +1291,7 @@ resolve_snell_latest() {
     [[ -n $cand ]] || continue
     if curl -fsSI --max-time 8 "https://dl.nssurge.com/snell/snell-server-${cand}-linux-${arch}.zip" >/dev/null 2>&1; then
       resolved=$cand
-      if [[ -n $CACHED_SNELL_KB_HTML ]]; then
+      if [[ -n $kb_cands ]] && printf '%s\n' "$kb_cands" | grep -Fxq "$cand"; then
         src="surge-kb"
       else
         src="fallback-head"
@@ -3897,12 +3927,15 @@ update_sh() {
       return 0
     fi
   fi
+  if ! chmod 0755 "$tmp"; then
+    rm -f "$tmp"
+    die '设置脚本权限失败.'
+  fi
   bak="${dest_dir}/.ss-rust.sh.bak.$$"
   if [[ -e $0 ]] && ! cp -pf "$0" "$bak"; then
     rm -f "$tmp" "$bak"
     die '备份当前脚本失败，已中止更新.'
   fi
-  chmod 0755 "$tmp" || { rm -f "$tmp" "$bak"; die '设置脚本权限失败.'; }
   if ! mv -f "$tmp" "$0"; then
     rm -f "$tmp"
     die "替换脚本失败，备份保留于 ${bak}."
@@ -4533,9 +4566,69 @@ legacy_canonical_rel() {
   printf '%s' "$rel"
 }
 
-legacy_unit_name_allowed() {
-  local u=$1 allow_legacy_ss_cfg=${2:-0}
+legacy_unit_name_allowed_for_component() {
+  local u=$1 comp_id=${2:-} allow_legacy_ss_cfg=${3:-0}
   [[ -n $u && $u != */* && $u =~ ^[A-Za-z0-9_.@-]+$ ]] || return 1
+  if legacy_is_managed_unit "$u"; then
+    if [[ $comp_id == "ss-rust-legacy" && $allow_legacy_ss_cfg == "1" && $u == "$SS_UNIT_NAME" ]] && ! proto_installed ss; then
+      return 0
+    fi
+    return 1
+  fi
+  case "$comp_id" in
+    ss-libev)
+      case "$u" in shadowsocks-libev.service|shadowsocks-libev-server@*.service|ss-libev.service) return 0 ;; esac ;;
+    ss-rust-3p)
+      case "$u" in shadowsocks-rust.service|shadowsocks-rust@*.service|ssserver.service|ss-server.service) return 0 ;; esac ;;
+    ss-rust-legacy)
+      return 1 ;;
+    ss-other)
+      case "$u" in shadowsocks.service|shadowsocks-go.service|go-shadowsocks2.service|shadowsocksr.service|ssr.service) return 0 ;; esac ;;
+    danted)
+      case "$u" in danted.service) return 0 ;; esac ;;
+    gost)
+      case "$u" in gost.service|gost@*.service) return 0 ;; esac ;;
+    microsocks)
+      case "$u" in microsocks.service) return 0 ;; esac ;;
+    3proxy)
+      case "$u" in 3proxy.service) return 0 ;; esac ;;
+    snell-3p)
+      case "$u" in snell.service|snell-server.service|snell@*.service|snell-v*.service) return 0 ;; esac ;;
+    anytls-3p)
+      case "$u" in anytls.service|anytls-server.service|anytls-rs.service) return 0 ;; esac ;;
+    singbox-3p)
+      case "$u" in sing-box.service|sing-box@*.service|singbox.service) return 0 ;; esac ;;
+    wg-*)
+      local wg_if=${comp_id#wg-}
+      [[ -n $wg_if && $wg_if != "$WG_IFACE" && $wg_if =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
+      [[ $u == "wg-quick@${wg_if}.service" ]] && return 0 ;;
+    awg-3p)
+      case "$u" in awg-quick@*.service) return 0 ;; esac ;;
+    xray)
+      case "$u" in xray.service|xray@*.service) return 0 ;; esac ;;
+    v2ray)
+      case "$u" in v2ray.service|v2ray@*.service) return 0 ;; esac ;;
+    hysteria)
+      case "$u" in hysteria-server.service|hysteria-server@*.service|hysteria.service|hy2.service) return 0 ;; esac ;;
+    tuic)
+      case "$u" in tuic.service|tuic-server.service) return 0 ;; esac ;;
+    trojan)
+      case "$u" in trojan.service|trojan-go.service|trojan-gfw.service) return 0 ;; esac ;;
+    x-ui)
+      case "$u" in x-ui.service|3x-ui.service) return 0 ;; esac ;;
+    mihomo)
+      case "$u" in mihomo.service|clash.service|clash-meta.service) return 0 ;; esac ;;
+  esac
+  return 1
+}
+
+legacy_unit_name_allowed() {
+  local u=$1 allow_legacy_ss_cfg=${2:-0} comp_id=${3:-}
+  [[ -n $u && $u != */* && $u =~ ^[A-Za-z0-9_.@-]+$ ]] || return 1
+  if [[ -n $comp_id ]]; then
+    legacy_unit_name_allowed_for_component "$u" "$comp_id" "$allow_legacy_ss_cfg"
+    return $?
+  fi
   if legacy_is_managed_unit "$u"; then
     if [[ $allow_legacy_ss_cfg == "1" && $u == "$SS_UNIT_NAME" ]] && ! proto_installed ss; then
       return 0
@@ -4568,8 +4661,98 @@ legacy_unit_name_allowed() {
   esac
 }
 
+legacy_rel_owned_by_component() {
+  local comp_id=$1 kind=$2 rel=$3 allow_legacy_ss_cfg=${4:-0}
+  if [[ $kind == "dir" ]]; then
+    case "$comp_id" in
+      ss-libev) [[ $rel == "/etc/shadowsocks-libev" ]] ;;
+      ss-rust-3p) [[ $rel == "/etc/shadowsocks-rust" ]] ;;
+      ss-other) [[ $rel == "/etc/shadowsocks-go" || $rel == "/etc/shadowsocksr" ]] ;;
+      gost) [[ $rel == "/etc/gost" ]] ;;
+      3proxy) [[ $rel == "/etc/3proxy" ]] ;;
+      snell-3p) case "$rel" in /etc/snell|/usr/local/snell|/root/snell|/opt/snell) return 0 ;; esac; return 1 ;;
+      anytls-3p) case "$rel" in /etc/anytls|/usr/local/etc/anytls|/usr/local/anytls) return 0 ;; esac; return 1 ;;
+      singbox-3p) case "$rel" in /etc/sing-box|/usr/local/etc/sing-box) return 0 ;; esac; return 1 ;;
+      awg-3p) [[ $rel == "/etc/amnezia/amneziawg" ]] ;;
+      xray) case "$rel" in /usr/local/etc/xray|/etc/xray|/usr/local/share/xray) return 0 ;; esac; return 1 ;;
+      v2ray) case "$rel" in /usr/local/etc/v2ray|/etc/v2ray|/usr/local/share/v2ray) return 0 ;; esac; return 1 ;;
+      hysteria) [[ $rel == "/etc/hysteria" ]] ;;
+      tuic) [[ $rel == "/etc/tuic" ]] ;;
+      trojan) case "$rel" in /etc/trojan|/etc/trojan-go|/usr/local/etc/trojan) return 0 ;; esac; return 1 ;;
+      x-ui) case "$rel" in /usr/local/x-ui|/etc/x-ui) return 0 ;; esac; return 1 ;;
+      mihomo) case "$rel" in /etc/mihomo|/etc/clash) return 0 ;; esac; return 1 ;;
+      *) return 1 ;;
+    esac
+    return $?
+  fi
+
+  case "$rel" in
+    /etc/systemd/system/multi-user.target.wants/*.service)
+      local u=${rel#/etc/systemd/system/multi-user.target.wants/}
+      legacy_unit_name_allowed_for_component "$u" "$comp_id" "$allow_legacy_ss_cfg"
+      return $?
+      ;;
+    /etc/systemd/system/*.service)
+      local u=${rel#/etc/systemd/system/}
+      legacy_unit_name_allowed_for_component "$u" "$comp_id" "$allow_legacy_ss_cfg"
+      return $?
+      ;;
+  esac
+
+  case "$comp_id" in
+    ss-libev)
+      [[ $rel == "/usr/local/bin/ss-server" ]] ;;
+    ss-rust-3p)
+      [[ $rel == "/usr/local/bin/ssserver" || $rel == "/usr/bin/ssserver" ]] ;;
+    ss-rust-legacy)
+      if [[ $rel == "/etc/ss-rust/config.json" ]]; then
+        [[ $allow_legacy_ss_cfg == "1" ]] && ! proto_installed ss
+        return $?
+      fi
+      [[ $rel == "/usr/local/bin/ss-rust" || $rel == "/usr/local/bin/ss-rust.glibc-bak" || $rel == "/etc/ss-rust.json" ]] ;;
+    ss-other)
+      case "$rel" in /etc/shadowsocks.json|/usr/local/bin/go-shadowsocks2|/usr/local/bin/shadowsocks-server) return 0 ;; esac; return 1 ;;
+    danted)
+      [[ $rel == "/etc/danted.conf" ]] ;;
+    gost)
+      [[ $rel == "/usr/local/bin/gost" || $rel == "/usr/bin/gost" ]] ;;
+    microsocks)
+      [[ $rel == "/usr/local/bin/microsocks" ]] ;;
+    3proxy)
+      [[ $rel == "/usr/local/bin/3proxy" || $rel == "/etc/3proxy.cfg" ]] ;;
+    snell-3p)
+      case "$rel" in /etc/snell-server.conf|/etc/snell.conf|/usr/local/bin/snell-server|/usr/bin/snell-server|/usr/local/snell/snell-server) return 0 ;; esac; return 1 ;;
+    anytls-3p)
+      case "$rel" in /usr/local/bin/anytls-server|/usr/bin/anytls-server|/usr/local/bin/anytls-rs|/usr/local/anytls/anytls-server) return 0 ;; esac; return 1 ;;
+    singbox-3p)
+      [[ $rel == "/usr/local/bin/sing-box" || $rel == "/usr/bin/sing-box" ]] ;;
+    wg-*)
+      local wg_if=${comp_id#wg-}
+      [[ -n $wg_if && $wg_if != "$WG_IFACE" && $wg_if =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
+      [[ $rel == "/etc/wireguard/${wg_if}.conf" ]] ;;
+    awg-3p)
+      [[ $rel == "/usr/local/bin/amneziawg-go" || $rel == "/usr/bin/awg" ]] ;;
+    xray)
+      [[ $rel == "/usr/local/bin/xray" || $rel == "/usr/bin/xray" ]] ;;
+    v2ray)
+      [[ $rel == "/usr/local/bin/v2ray" || $rel == "/usr/bin/v2ray" ]] ;;
+    hysteria)
+      [[ $rel == "/usr/local/bin/hysteria" || $rel == "/usr/bin/hysteria" ]] ;;
+    tuic)
+      [[ $rel == "/usr/local/bin/tuic-server" || $rel == "/usr/local/bin/tuic" ]] ;;
+    trojan)
+      [[ $rel == "/usr/local/bin/trojan" || $rel == "/usr/local/bin/trojan-go" ]] ;;
+    x-ui)
+      [[ $rel == "/usr/bin/x-ui" || $rel == "/usr/local/bin/x-ui" || $rel == "/usr/local/x-ui/x-ui" ]] ;;
+    mihomo)
+      [[ $rel == "/usr/local/bin/mihomo" || $rel == "/usr/local/bin/clash" || $rel == "/usr/local/bin/clash-meta" ]] ;;
+    *)
+      return 1 ;;
+  esac
+}
+
 legacy_path_allowed_for_deletion() {
-  local full=$1 kind=${2:-file} allow_legacy_ss_cfg=${3:-0} rel canon_full norm_cfg
+  local full=$1 kind=${2:-file} allow_legacy_ss_cfg=${3:-0} comp_id=${4:-} rel canon_full norm_cfg
   rel=$(legacy_canonical_rel "$full") || return 1
 
   if [[ -e $full || -L $full ]]; then
@@ -4583,7 +4766,7 @@ legacy_path_allowed_for_deletion() {
   norm_cfg=$(readlink -m -- "${CFGDIR%/}" 2>/dev/null || printf '%s' "${CFGDIR%/}")
   canon_full=$(readlink -m -- "$full" 2>/dev/null || printf '%s' "$full")
   if [[ -n $norm_cfg && ( $canon_full == "$norm_cfg" || $canon_full == "${norm_cfg}/"* ) ]]; then
-    if [[ $kind == "file" && $allow_legacy_ss_cfg == "1" ]] && ! proto_installed ss && [[ $canon_full == "${norm_cfg}/config.json" ]]; then
+    if [[ $kind == "file" && $allow_legacy_ss_cfg == "1" ]] && ! proto_installed ss && [[ $canon_full == "${norm_cfg}/config.json" ]] && [[ -z $comp_id || $comp_id == "ss-rust-legacy" ]]; then
       :
     else
       return 1
@@ -4593,7 +4776,9 @@ legacy_path_allowed_for_deletion() {
     return 1
   fi
 
-  if [[ $kind == "dir" ]]; then
+  if [[ -n $comp_id ]]; then
+    legacy_rel_owned_by_component "$comp_id" "$kind" "$rel" "$allow_legacy_ss_cfg" || return 1
+  elif [[ $kind == "dir" ]]; then
     case "$rel" in
       /etc/shadowsocks-libev|/etc/shadowsocks-rust|/etc/shadowsocks-go|/etc/shadowsocksr| \
       /etc/gost|/etc/3proxy|/etc/snell|/usr/local/snell|/root/snell|/opt/snell| \
@@ -4602,53 +4787,55 @@ legacy_path_allowed_for_deletion() {
       /usr/local/etc/v2ray|/etc/v2ray|/usr/local/share/v2ray|/etc/hysteria|/etc/tuic| \
       /etc/trojan|/etc/trojan-go|/usr/local/etc/trojan|/usr/local/x-ui|/etc/x-ui| \
       /etc/mihomo|/etc/clash)
-        return 0
         ;;
       *)
         return 1
         ;;
     esac
+  else
+    local allowed=0
+    case "$rel" in
+      /etc/systemd/system/multi-user.target.wants/*.service)
+        local u=${rel#/etc/systemd/system/multi-user.target.wants/}
+        legacy_unit_name_allowed "$u" "$allow_legacy_ss_cfg" && allowed=1
+        ;;
+      /etc/systemd/system/*.service)
+        local u=${rel#/etc/systemd/system/}
+        legacy_unit_name_allowed "$u" "$allow_legacy_ss_cfg" && allowed=1
+        ;;
+      /etc/wireguard/*.conf)
+        local wg_base=${rel#/etc/wireguard/}
+        local wg_if=${wg_base%.conf}
+        if [[ $wg_base != */* && -n $wg_if && $wg_if != "$WG_IFACE" && $wg_if =~ ^[A-Za-z0-9_.-]+$ ]]; then
+          allowed=1
+        fi
+        ;;
+      /etc/ss-rust/config.json)
+        if [[ $allow_legacy_ss_cfg == "1" ]] && ! proto_installed ss; then
+          allowed=1
+        fi
+        ;;
+      /etc/shadowsocks.json|/etc/ss-rust.json|/etc/danted.conf|/etc/3proxy.cfg|/etc/snell-server.conf|/etc/snell.conf| \
+      /usr/local/bin/ss-server|/usr/local/bin/ssserver|/usr/bin/ssserver| \
+      /usr/local/bin/ss-rust|/usr/local/bin/ss-rust.glibc-bak| \
+      /usr/local/bin/go-shadowsocks2|/usr/local/bin/shadowsocks-server| \
+      /usr/local/bin/gost|/usr/bin/gost|/usr/local/bin/microsocks|/usr/local/bin/3proxy| \
+      /usr/local/bin/snell-server|/usr/bin/snell-server|/usr/local/snell/snell-server| \
+      /usr/local/bin/anytls-server|/usr/bin/anytls-server|/usr/local/bin/anytls-rs|/usr/local/anytls/anytls-server| \
+      /usr/local/bin/sing-box|/usr/bin/sing-box|/usr/local/bin/amneziawg-go|/usr/bin/awg| \
+      /usr/local/bin/xray|/usr/bin/xray|/usr/local/bin/v2ray|/usr/bin/v2ray| \
+      /usr/local/bin/hysteria|/usr/bin/hysteria|/usr/local/bin/tuic-server|/usr/local/bin/tuic| \
+      /usr/local/bin/trojan|/usr/local/bin/trojan-go|/usr/bin/x-ui|/usr/local/bin/x-ui|/usr/local/x-ui/x-ui| \
+      /usr/local/bin/mihomo|/usr/local/bin/clash|/usr/local/bin/clash-meta)
+        allowed=1
+        ;;
+    esac
+    (( allowed == 1 )) || return 1
   fi
 
-  # kind == "file"
-  local allowed=0
-  case "$rel" in
-    /etc/systemd/system/multi-user.target.wants/*.service)
-      local u=${rel#/etc/systemd/system/multi-user.target.wants/}
-      legacy_unit_name_allowed "$u" "$allow_legacy_ss_cfg" && allowed=1
-      ;;
-    /etc/systemd/system/*.service)
-      local u=${rel#/etc/systemd/system/}
-      legacy_unit_name_allowed "$u" "$allow_legacy_ss_cfg" && allowed=1
-      ;;
-    /etc/wireguard/*.conf)
-      local wg_base=${rel#/etc/wireguard/}
-      local wg_if=${wg_base%.conf}
-      if [[ $wg_base != */* && -n $wg_if && $wg_if != "$WG_IFACE" && $wg_if =~ ^[A-Za-z0-9_.-]+$ ]]; then
-        allowed=1
-      fi
-      ;;
-    /etc/ss-rust/config.json)
-      if [[ $allow_legacy_ss_cfg == "1" ]] && ! proto_installed ss; then
-        allowed=1
-      fi
-      ;;
-    /etc/shadowsocks.json|/etc/ss-rust.json|/etc/danted.conf|/etc/3proxy.cfg|/etc/snell-server.conf|/etc/snell.conf| \
-    /usr/local/bin/ss-server|/usr/local/bin/ssserver|/usr/bin/ssserver| \
-    /usr/local/bin/ss-rust|/usr/local/bin/ss-rust.glibc-bak| \
-    /usr/local/bin/go-shadowsocks2|/usr/local/bin/shadowsocks-server| \
-    /usr/local/bin/gost|/usr/bin/gost|/usr/local/bin/microsocks|/usr/local/bin/3proxy| \
-    /usr/local/bin/snell-server|/usr/bin/snell-server|/usr/local/snell/snell-server| \
-    /usr/local/bin/anytls-server|/usr/bin/anytls-server|/usr/local/bin/anytls-rs|/usr/local/anytls/anytls-server| \
-    /usr/local/bin/sing-box|/usr/bin/sing-box|/usr/local/bin/amneziawg-go|/usr/bin/awg| \
-    /usr/local/bin/xray|/usr/bin/xray|/usr/local/bin/v2ray|/usr/bin/v2ray| \
-    /usr/local/bin/hysteria|/usr/bin/hysteria|/usr/local/bin/tuic-server|/usr/local/bin/tuic| \
-    /usr/local/bin/trojan|/usr/local/bin/trojan-go|/usr/bin/x-ui|/usr/local/bin/x-ui|/usr/local/x-ui/x-ui| \
-    /usr/local/bin/mihomo|/usr/local/bin/clash|/usr/local/bin/clash-meta)
-      allowed=1
-      ;;
-  esac
-  (( allowed == 1 )) || return 1
+  if [[ $kind == "dir" ]]; then
+    return 0
+  fi
 
   # 保护本脚本已安装协议正在使用的二进制与符号链接
   case "$rel" in
@@ -4698,25 +4885,29 @@ legacy_path_allowed_for_deletion() {
 }
 
 legacy_path_safe_to_delete() {
-  local full=$1 allow_legacy_ss_cfg=${2:-0} kind="file"
+  local full=$1 allow_legacy_ss_cfg=${2:-0} comp_id=${3:-} kind="file"
   if [[ ! -L $full && -d $full ]]; then
     kind="dir"
   fi
-  legacy_path_allowed_for_deletion "$full" "$kind" "$allow_legacy_ss_cfg"
+  legacy_path_allowed_for_deletion "$full" "$kind" "$allow_legacy_ss_cfg" "$comp_id"
 }
 
 legacy_safe_remove() {
-  local path=$1 allow_legacy_ss_cfg=${2:-0}
+  local path=$1 allow_legacy_ss_cfg=${2:-0} comp_id=${3:-}
   [[ -e $path || -L $path ]] || return 0
+  if [[ -z $comp_id ]]; then
+    note "跳过未绑定组件的删除路径: ${path}"
+    return 1
+  fi
   if [[ -L $path || -f $path ]]; then
-    if ! legacy_path_allowed_for_deletion "$path" file "$allow_legacy_ss_cfg"; then
-      note "跳过受保护或非白名单路径: ${path}"
+    if ! legacy_path_allowed_for_deletion "$path" file "$allow_legacy_ss_cfg" "$comp_id"; then
+      note "跳过受保护或非组件白名单路径 (${comp_id}): ${path}"
       return 1
     fi
     rm -f -- "$path" || return 1
   elif [[ -d $path ]]; then
-    if ! legacy_path_allowed_for_deletion "$path" dir "$allow_legacy_ss_cfg"; then
-      note "跳过受保护或非白名单目录: ${path}"
+    if ! legacy_path_allowed_for_deletion "$path" dir "$allow_legacy_ss_cfg" "$comp_id"; then
+      note "跳过受保护或非组件白名单目录 (${comp_id}): ${path}"
       return 1
     fi
     rm -rf -- "$path" || return 1
@@ -4984,7 +5175,7 @@ legacy_scan_entry() {
   for rel_b in $bin_paths; do
     full_b=$(legacy_path "$rel_b")
     if [[ -e $full_b || -L $full_b ]]; then
-      if legacy_path_allowed_for_deletion "$full_b" file; then
+      if legacy_path_allowed_for_deletion "$full_b" file 0 "$id"; then
         found_bins=$(legacy_pipe_append_unique "$found_bins" "$full_b")
       fi
     fi
@@ -4995,26 +5186,26 @@ legacy_scan_entry() {
     if [[ -e $full_c || -L $full_c ]]; then
       local ckind="file"
       [[ ! -L $full_c && -d $full_c ]] && ckind="dir"
-      if legacy_path_allowed_for_deletion "$full_c" "$ckind"; then
+      if legacy_path_allowed_for_deletion "$full_c" "$ckind" 0 "$id"; then
         found_cfgs=$(legacy_pipe_append_unique "$found_cfgs" "$full_c")
         port_scan_cfgs=$(legacy_pipe_append_unique "$port_scan_cfgs" "$full_c")
       fi
     fi
   done
 
-  # 从发现的 systemd ExecStart 提取额外路径：仅白名单路径纳入删除，未知路径仅作信息提示
+  # 从发现的 systemd ExecStart 提取额外路径：仅本组件白名单路径纳入删除，未知或跨组件路径仅作信息提示
   local ufile exec_line exec_bin exec_cfg
   for u in $found_units; do
     ufile=$(legacy_unit_file_path "$u" || true)
     [[ -n $ufile && -r $ufile ]] || continue
-    exec_line=$(sed -nE 's/^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*-?//p' "$ufile" | head -n1 || true)
+    exec_line=$(sed -nE 's/^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*//p' "$ufile" | head -n1 || true)
     [[ -n $exec_line ]] || continue
-    exec_bin=$(printf '%s\n' "$exec_line" | awk '{print $1}')
+    exec_bin=$(systemd_exec_first_token "$ufile" 2>/dev/null || true)
     if [[ $exec_bin == /* ]]; then
       local full_eb
       full_eb=$(legacy_path "$exec_bin")
       if [[ -e $full_eb || -L $full_eb ]]; then
-        if legacy_path_allowed_for_deletion "$full_eb" file; then
+        if legacy_path_allowed_for_deletion "$full_eb" file 0 "$id"; then
           found_bins=$(legacy_pipe_append_unique "$found_bins" "$full_eb")
         elif [[ $full_eb != "$(legacy_path "/usr/bin/env")" ]]; then
           found_notes=$(legacy_pipe_append_unique "$found_notes" "ExecStart二进制(未自动删除): ${full_eb}")
@@ -5028,7 +5219,7 @@ legacy_scan_entry() {
       if [[ -e $full_ec || -L $full_ec ]]; then
         [[ ! -L $full_ec && -d $full_ec ]] && eckind="dir"
         port_scan_cfgs=$(legacy_pipe_append_unique "$port_scan_cfgs" "$full_ec")
-        if legacy_path_allowed_for_deletion "$full_ec" "$eckind"; then
+        if legacy_path_allowed_for_deletion "$full_ec" "$eckind" 0 "$id"; then
           if ! legacy_cfg_covered "$found_cfgs" "$full_ec"; then
             found_cfgs=$(legacy_pipe_append_unique "$found_cfgs" "$full_ec")
           fi
@@ -5103,43 +5294,47 @@ scan_legacy_protocols() {
 
   # 检测早期非本脚本（或 glibc 版）ss-rust 二进制残留
   if ! proto_installed ss; then
-    local leg_bin leg_bak leg_ufile="" leg_exec="" leg_units="" leg_bins="" leg_cfgs="" leg_notes="" leg_port_cfgs="" leg_state="残留文件" leg_src="文件残留" leg_ports="-"
+    local leg_bin leg_bak leg_ufile="" leg_exec="" leg_exec_tok="" leg_tok_base="" leg_units="" leg_bins="" leg_cfgs="" leg_notes="" leg_port_cfgs="" leg_state="残留文件" leg_src="文件残留" leg_ports="-"
     leg_bin=$(legacy_path "/usr/local/bin/ss-rust")
     leg_bak=$(legacy_path "/usr/local/bin/ss-rust.glibc-bak")
     if [[ -e $leg_bin || -L $leg_bin ]]; then
-      if legacy_path_allowed_for_deletion "$leg_bin" file; then
+      if legacy_path_allowed_for_deletion "$leg_bin" file 0 "ss-rust-legacy"; then
         leg_bins=$(legacy_pipe_append_unique "$leg_bins" "$leg_bin")
       fi
     fi
     if legacy_unit_exists "$SS_UNIT_NAME"; then
       leg_ufile=$(legacy_unit_file_path "$SS_UNIT_NAME" || true)
       if [[ -n $leg_ufile && -r $leg_ufile ]]; then
-        leg_exec=$(sed -nE 's/^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*-?//p' "$leg_ufile" | head -n1 || true)
+        leg_exec=$(sed -nE 's/^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*//p' "$leg_ufile" | head -n1 || true)
+        leg_exec_tok=$(systemd_exec_first_token "$leg_ufile" 2>/dev/null || true)
+        [[ -n $leg_exec_tok ]] && leg_tok_base=$(basename -- "$leg_exec_tok" 2>/dev/null || true)
       fi
-      # 若单元执行旧版 ss-rust 二进制（而非本脚本 ssserver / ssservice），才认定为旧版 ss-rust
-      if [[ $leg_exec == *"/ss-rust "* || $leg_exec == *"/ss-rust" ]] || [[ -n $leg_bins && $leg_exec != *"/ssserver "* && $leg_exec != *"/ssservice "* ]]; then
-        leg_units="$SS_UNIT_NAME"
-        leg_src="systemd"
-        if legacy_unit_active "$SS_UNIT_NAME"; then
-          leg_state="运行中"
-        else
-          leg_state="已停止"
+      # 仅当首可执行文件为旧版 ss-rust（而非本脚本 ssserver / ssservice）时，才认定为旧版 ss-rust
+      if ! ss_exec_token_is_managed "$leg_exec_tok"; then
+        if [[ $leg_tok_base == "ss-rust" || -n $leg_bins ]]; then
+          leg_units="$SS_UNIT_NAME"
+          leg_src="systemd"
+          if legacy_unit_active "$SS_UNIT_NAME"; then
+            leg_state="运行中"
+          else
+            leg_state="已停止"
+          fi
         fi
       fi
     fi
     if [[ -n $leg_units || -n $leg_bins ]]; then
-      if [[ -e $leg_bak ]] && legacy_path_allowed_for_deletion "$leg_bak" file; then
+      if [[ -e $leg_bak ]] && legacy_path_allowed_for_deletion "$leg_bak" file 0 "ss-rust-legacy"; then
         leg_bins=$(legacy_pipe_append_unique "$leg_bins" "$leg_bak")
       fi
       local leg_cfg_cand leg_exec_cfg=""
-      if [[ $leg_exec != *"/ssserver "* && $leg_exec != *"/ssservice "* ]]; then
+      if ! ss_exec_token_is_managed "$leg_exec_tok"; then
         if [[ -n $leg_exec ]]; then
           leg_exec_cfg=$(printf '%s\n' "$leg_exec" | sed -nE 's/.*[[:space:]](-c|--config|-config)[[:space:]]+([^[:space:]]+).*/\2/p' | head -n1 || true)
           if [[ $leg_exec_cfg == /* ]]; then
             leg_cfg_cand=$(legacy_path "$leg_exec_cfg")
             if [[ -e $leg_cfg_cand ]]; then
               leg_port_cfgs=$(legacy_pipe_append_unique "$leg_port_cfgs" "$leg_cfg_cand")
-              if legacy_path_allowed_for_deletion "$leg_cfg_cand" file 1; then
+              if legacy_path_allowed_for_deletion "$leg_cfg_cand" file 1 "ss-rust-legacy"; then
                 leg_cfgs=$(legacy_pipe_append_unique "$leg_cfgs" "$leg_cfg_cand")
               else
                 leg_notes=$(legacy_pipe_append_unique "$leg_notes" "ExecStart配置(未自动删除): ${leg_cfg_cand}")
@@ -5148,13 +5343,13 @@ scan_legacy_protocols() {
           fi
         fi
         leg_cfg_cand=$(legacy_path "/etc/ss-rust/config.json")
-        if [[ -e $leg_cfg_cand ]] && legacy_path_allowed_for_deletion "$leg_cfg_cand" file 1; then
+        if [[ -e $leg_cfg_cand ]] && legacy_path_allowed_for_deletion "$leg_cfg_cand" file 1 "ss-rust-legacy"; then
           leg_cfgs=$(legacy_pipe_append_unique "$leg_cfgs" "$leg_cfg_cand")
           leg_port_cfgs=$(legacy_pipe_append_unique "$leg_port_cfgs" "$leg_cfg_cand")
         fi
       fi
       leg_cfg_cand=$(legacy_path "/etc/ss-rust.json")
-      if [[ -e $leg_cfg_cand ]] && legacy_path_allowed_for_deletion "$leg_cfg_cand" file 1; then
+      if [[ -e $leg_cfg_cand ]] && legacy_path_allowed_for_deletion "$leg_cfg_cand" file 1 "ss-rust-legacy"; then
         leg_cfgs=$(legacy_pipe_append_unique "$leg_cfgs" "$leg_cfg_cand")
         leg_port_cfgs=$(legacy_pipe_append_unique "$leg_port_cfgs" "$leg_cfg_cand")
       fi
@@ -5270,7 +5465,7 @@ scan_legacy_protocols() {
     [[ -n $iface ]] || continue
     local wg_u="wg-quick@${iface}.service" wg_units="" wg_cfgs="" wg_src="文件残留" wg_state="残留文件" wg_ports="" wg_cfg_path
     wg_cfg_path=$(legacy_path "/etc/wireguard/${iface}.conf")
-    if [[ -e $wg_cfg_path ]] && legacy_path_safe_to_delete "$wg_cfg_path"; then
+    if [[ -e $wg_cfg_path ]] && legacy_path_allowed_for_deletion "$wg_cfg_path" file 0 "wg-${iface}"; then
       wg_cfgs=$wg_cfg_path
     fi
     if legacy_unit_exists "$wg_u" || legacy_unit_active "$wg_u"; then
@@ -5385,12 +5580,13 @@ print_legacy_inventory() {
 
 uninstall_legacy_index() {
   local idx=$1 u pkg path allow_legacy_ss=0 had_err=0 stop_err=0
+  local comp_id=${LEGACY_IDS[$idx]}
   local units=${LEGACY_UNITS[$idx]}
   local pkgs=${LEGACY_PKGS[$idx]}
   local bins=${LEGACY_BINS[$idx]}
   local cfgs=${LEGACY_CFGS[$idx]}
 
-  if [[ ${LEGACY_IDS[$idx]} == "ss-rust-legacy" ]] && ! proto_installed ss; then
+  if [[ $comp_id == "ss-rust-legacy" ]] && ! proto_installed ss; then
     allow_legacy_ss=1
   fi
 
@@ -5461,8 +5657,8 @@ uninstall_legacy_index() {
     local uf1 uf2
     uf1=$(legacy_path "/etc/systemd/system/${u}")
     uf2=$(legacy_path "/etc/systemd/system/multi-user.target.wants/${u}")
-    legacy_safe_remove "$uf1" "$allow_legacy_ss" || had_err=1
-    legacy_safe_remove "$uf2" "$allow_legacy_ss" || had_err=1
+    legacy_safe_remove "$uf1" "$allow_legacy_ss" "$comp_id" || had_err=1
+    legacy_safe_remove "$uf2" "$allow_legacy_ss" "$comp_id" || had_err=1
   done
 
   if [[ -z $LEGACY_ROOT && $SKIP_SYSTEMD != "1" && $EUID -eq 0 ]] && command -v apt-get >/dev/null 2>&1; then
@@ -5492,11 +5688,11 @@ uninstall_legacy_index() {
   local IFS='|'
   for path in $bins; do
     [[ -n $path ]] || continue
-    legacy_safe_remove "$path" "$allow_legacy_ss" || had_err=1
+    legacy_safe_remove "$path" "$allow_legacy_ss" "$comp_id" || had_err=1
   done
   for path in $cfgs; do
     [[ -n $path ]] || continue
-    legacy_safe_remove "$path" "$allow_legacy_ss" || had_err=1
+    legacy_safe_remove "$path" "$allow_legacy_ss" "$comp_id" || had_err=1
   done
   unset IFS
 

@@ -41,8 +41,10 @@ ALLOWED_SCRIPT_DIFF_KEYS = ALLOWED_FALLBACK_KEYS | ALLOWED_SHA256_DIFF_KEYS
 REQUIRED_SMOKE_KEYS = frozenset({"tag", "go_arch", "ran", "passed", "sha256_verified", "archive_sha256", "details"})
 
 
-def parse_stable_semver(tag: str) -> tuple[int, int, int] | None:
-    m = STABLE_TAG_RE.fullmatch((tag or "").strip())
+def parse_stable_semver(tag: Any) -> tuple[int, int, int] | None:
+    if type(tag) is not str:
+        return None
+    m = STABLE_TAG_RE.fullmatch(tag)
     if not m:
         return None
     return int(m.group(1)), int(m.group(2)), int(m.group(3))
@@ -189,7 +191,8 @@ def verify_sha256_file_text(text: str, expected_filename: str) -> bool:
 
 def check_shadowsocks(cur_ver: str, token: str) -> dict[str, Any]:
     rel = http_get_json(SS_API_URL, token)
-    tag = (rel.get("tag_name") or "").strip()
+    raw_tag = rel.get("tag_name")
+    tag = raw_tag if type(raw_tag) is str else ""
     url = rel.get("html_url", "https://github.com/shadowsocks/shadowsocks-rust/releases")
     stable_ok = parse_stable_semver(tag) is not None
     assets_by_name = {a.get("name", ""): a for a in rel.get("assets", [])}
@@ -525,7 +528,8 @@ def extract_asset_sha256(assets_by_name: dict[str, dict[str, Any]], asset_name: 
 
 def check_singbox(cur_ver: str, token: str, smoke: bool) -> dict[str, Any]:
     rel = http_get_json(SINGBOX_API_URL, token)
-    tag = (rel.get("tag_name") or "").strip()
+    raw_tag = rel.get("tag_name")
+    tag = raw_tag if type(raw_tag) is str else ""
     stable_ok = parse_stable_semver(tag) is not None
     ver_no_v = tag.lstrip("v")
     url = rel.get("html_url", "https://github.com/SagerNet/sing-box/releases")
@@ -636,7 +640,8 @@ def check_snell(cur_v6: str, cur_v5: str, latest_known_major: int) -> dict[str, 
 
 def check_anytls_go(cur_ver: str, token: str) -> dict[str, Any]:
     rel = http_get_json(ANYTLS_GO_API_URL, token)
-    tag = (rel.get("tag_name") or "").strip()
+    raw_tag = rel.get("tag_name")
+    tag = raw_tag if type(raw_tag) is str else ""
     url = rel.get("html_url", "https://github.com/anytls/anytls-go/releases")
     body = (rel.get("body") or "").strip()
     if len(body) > 1500:
@@ -1092,7 +1097,8 @@ def run_smoke_only() -> dict[str, Any]:
     resolved_valid_tag = ""
     try:
         rel = http_get_json(SINGBOX_API_URL, github_token="")
-        tag = (rel.get("tag_name") or "").strip()
+        raw_tag = rel.get("tag_name")
+        tag = raw_tag if type(raw_tag) is str else ""
         if parse_stable_semver(tag) is None:
             raise RuntimeError(f"Refusing non-stable sing-box tag in smoke-only mode: {tag!r}")
         resolved_valid_tag = tag
