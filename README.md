@@ -1,4 +1,4 @@
-# ss-rust.sh (v2.2.0 Multi-Protocol Installer)
+# ss-rust.sh (v2.2.1 Multi-Protocol Installer)
 
 Production-oriented one-click installer and lifecycle manager for **5 isolated, coexisting proxy & VPN protocols** on Debian and Ubuntu (`x86_64` / `aarch64`), powered by musl / static binaries that work regardless of host `glibc` version (avoiding `GLIBC_2.38 not found` errors on Debian 12 and older systems).
 
@@ -210,22 +210,23 @@ For automated testing without modifying live host state:
   - WireGuard: non-`wg-ssrust` interfaces (`wg0.conf`, `wg-quick@*.service`, `awg-quick@*.service`) without touching `wireguard-tools`
 - **Common mainstream proxies & panels**: `xray`, `v2ray`, `hysteria` (`hy2`), `tuic`, `trojan` / `trojan-go`, `x-ui` / `3x-ui`, and `mihomo` / `clash`.
 - **Safety guarantees**:
-  - Strict exclusion of `ss-rust.sh`-managed units, `/etc/ss-rust`, `/etc/wireguard/wg-ssrust.conf`, active shared binaries (`ssservice`, `snell-server`, `ss-rust-anytls`), system directories (`/etc`, `/usr/local/bin`, `/etc/wireguard`, `/lib/systemd/system`), and `dpkg`-owned binaries (removed only via `apt-get purge`).
-  - Interactive removal previews all actions and requires typing `yes`; non-interactive `./ss-rust.sh clean-legacy <id|all> --yes` refuses to delete anything without explicit `--yes`.
+  - Canonical path validation & strict allowlist: deletes only explicitly allowlisted proxy files (`rm -f`) and proxy-owned directories (`rm -rf`), rejecting traversal (`..`), `//`, symlinks escaping `SS_RUST_LEGACY_ROOT`, system directories (`/etc`, `/usr/local/bin`, `/etc/wireguard`, `/lib/systemd/system`), and `dpkg`-owned binaries (handled via `apt-get purge`).
+  - Protects all active `ss-rust.sh`-managed units/configs/binaries (with explicit exception for legacy non-managed `ss-rust.service` + `/etc/ss-rust/config.json` only when managed Shadowsocks is not installed); unfamiliar `ExecStart` binary/config paths are reported as informational notes only and never auto-deleted.
+  - Verifies service shutdown, file/directory removal, and residual vendor units before reporting success; interactive removal previews all actions and requires typing `yes`, while non-interactive `./ss-rust.sh clean-legacy <id|all> --yes` refuses deletion without `--yes`.
 
 ---
 
 ## Upstream Tracking & Safe Updates
 
 - **Dynamic Upstream Resolution**:
-  - `shadowsocks-rust` (`ss` / `socks`) and `SagerNet/sing-box` (`anytls` / userspace `wg`) resolve latest tags via GitHub API, automatically fall back to rate-limit-free GitHub `/releases/latest` HTTP redirects when API calls are throttled, and fall back to pinned defaults if offline.
-  - `snell-server` (`v6` / `v5`) queries Surge's official Knowledge Base and verifies `dl.nssurge.com` archive availability via HTTP `HEAD` before installing or upgrading, while alerting if a new major Snell version (`v7+`) appears upstream.
+  - `shadowsocks-rust` (`ss` / `socks`) and `SagerNet/sing-box` (`anytls` / userspace `wg`) resolve latest tags via GitHub API, fall back to rate-limit-free GitHub `/releases/latest` HTTP redirects when API calls are throttled, and use pinned fallback versions + pinned `sing-box` SHA-256 digests when offline (distinctly labeled as fallback in `check-update`).
+  - `snell-server` (`v6` / `v5`) queries Surge's official Knowledge Base, combines and version-sorts URL & text candidates, and verifies `dl.nssurge.com` archive availability via HTTP `HEAD`, while alerting if a new major Snell version (`v7+`) appears upstream.
   - Kernel WireGuard upgrades `wireguard-tools` via `apt-get install --only-upgrade` when newer candidate packages exist.
 - **Transactional Upgrades with Rollback**:
-  - New binaries are staged, SHA-256 verified (where published), and executable-tested (`--version` / `-v` / `version`) before touching installed paths; `sing-box` upgrades also pre-validate existing `/etc/ss-rust/anytls.json` and `/etc/ss-rust/wg/wg-singbox.json` via `check -c` prior to swap.
-  - If post-swap systemd startup or port listening fails, the previous binary is automatically restored and services are restarted.
+  - New binaries are staged, SHA-256 verified (always for `ssservice` via `.sha256`, and via official/pinned SHA-256 for `sing-box` when available, rejecting malformed digests), and executable-tested before backup/swap; `sing-box` upgrades pre-validate existing AnyTLS & WireGuard JSON configs via `check -c` prior to swap.
+  - Backup creation is required before replacement, prior service running/enabled states are preserved, and post-restart checks verify PID-owned socket binding and stability; on any failure the previous binary/links are restored and restoration is explicitly verified.
 - **Repository Daily Upstream Monitor**:
-  - [upstream-watch.yml](.github/workflows/upstream-watch.yml) runs [check-upstream.py](scripts/check-upstream.py) daily at `02:00 UTC` (and on manual dispatch), smoke-tests `sing-box check -c` against AnyTLS & WireGuard JSON templates, opens/updates a PR when compatible fallback versions bump, and opens GitHub Issues on breaking schema failures, new Snell major releases, or `anytls/anytls-go` upstream advisories.
+  - [upstream-watch.yml](.github/workflows/upstream-watch.yml) splits execution into two jobs: an unprivileged `smoke` job (`permissions: {}`, `persist-credentials: false`, no `GITHUB_TOKEN`) running `scripts/check-upstream.py --smoke-only` with stripped subprocess env to validate `sing-box` AnyTLS, dual-stack WireGuard, and IPv4-only WireGuard configs and output a strict verdict + SHA-256; and a privileged `publish` job (`--apply --no-smoke --smoke-report`, never executing downloaded binaries) that independently resolves all upstream versions/SHA-256 digests/alerts, cross-checks the smoke verdict against official digests, and validates `ss-rust.sh` & `README.md` diffs before opening/updating PRs or deduplicated GitHub Issues.
 
 ---
 

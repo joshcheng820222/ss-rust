@@ -5,30 +5,140 @@ on:
     - cron: '0 2 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: false
 
 jobs:
-  check-upstream:
+  smoke:
     runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Checkout repository (read-only, no credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run isolated sing-box smoke check
+        run: |
+          python3 scripts/check-upstream.py --smoke-only --report /tmp/smoke-result.json
+
+      - name: Upload sing-box smoke verdict
+        uses: actions/upload-artifact@v4
+        with:
+          name: singbox-smoke-report
+          path: /tmp/smoke-result.json
+          retention-days: 7
+
+  publish:
+    needs: smoke
+    if: ${{ !cancelled() && (needs.smoke.result == 'success' || needs.smoke.result == 'failure') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Run upstream version & compatibility check
+      - name: Download sing-box smoke verdict
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: singbox-smoke-report
+          path: /tmp
+
+      - name: Resolve upstream releases & apply validated updates
+        id: apply
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 scripts/check-upstream.py --apply --report /tmp/upstream-report.json
+          python3 scripts/check-upstream.py --apply --no-smoke --smoke-report /tmp/smoke-result.json --report /tmp/upstream-report.json
           if ! git diff --quiet -- ss-rust.sh; then
             bash -n ss-rust.sh
+            python3 - <<'PY'
+          import re
+          import subprocess
+
+          diff_lines = subprocess.check_output(
+              ['git', 'diff', '-U0', '--', 'ss-rust.sh'],
+              text=True,
+          ).splitlines()
+          allowed = re.compile(
+              r'^[+-](?:'
+              r'(?:SS_FALLBACK_VER|SINGBOX_FALLBACK_VER|SNELL_V6_FALLBACK_VER|SNELL_V5_FALLBACK_VER)="v[0-9]+\.[0-9]+\.[0-9]+"'
+              r'|(?:SINGBOX_FALLBACK_SHA256_AMD64|SINGBOX_FALLBACK_SHA256_ARM64)="[0-9a-f]{64}"'
+              r')$',
+              re.ASCII,
+          )
+          in_hunk = False
+          removed_keys, added_keys = [], []
+          for line in diff_lines:
+              if not in_hunk:
+                  if line.startswith('@@ '):
+                      in_hunk = True
+                      continue
+                  if line in ('diff --git a/ss-rust.sh b/ss-rust.sh', '--- a/ss-rust.sh', '+++ b/ss-rust.sh') or line.startswith('index '):
+                      continue
+                  raise SystemExit(f"Unexpected diff header in ss-rust.sh: {line!r}")
+              if line.startswith('@@ ') or line == r'\ No newline at end of file':
+                  continue
+              if not line.startswith(('+', '-')) or not allowed.fullmatch(line):
+                  raise SystemExit(f"Unexpected diff line in ss-rust.sh: {line!r}")
+              k = line[1:].split('=', 1)[0]
+              if line.startswith('-'):
+                  removed_keys.append(k)
+              else:
+                  added_keys.append(k)
+          if not removed_keys or sorted(removed_keys) != sorted(added_keys) or len(removed_keys) != len(set(removed_keys)):
+              raise SystemExit(f"Unexpected key set mismatch in ss-rust.sh diff: {removed_keys!r} vs {added_keys!r}")
+          PY
+          fi
+          if ! git diff --quiet -- README.md; then
+            python3 - <<'PY'
+          import re
+          import subprocess
+
+          diff_lines = subprocess.check_output(
+              ['git', 'diff', '-U0', '--', 'README.md'],
+              text=True,
+          ).splitlines()
+          allowed_line = re.compile(
+              r'^[-+](?:- Downloads official .*shadowsocks-rust.*fallback `v[0-9]+\.[0-9]+\.[0-9]+`'
+              r'|- Downloads official `SagerNet/sing-box` Linux release \(fallback `v[0-9]+\.[0-9]+\.[0-9]+`'
+              r'|  - \*\*v[56]\*\* \(fallback `v[0-9]+\.[0-9]+\.[0-9]+` (?:default|optional)\): `https://dl\.nssurge\.com/snell/snell-server-v[0-9]+\.[0-9]+\.[0-9]+-linux-)',
+              re.ASCII,
+          )
+          in_hunk = False
+          removed, added = [], []
+          for line in diff_lines:
+              if not in_hunk:
+                  if line.startswith('@@ '):
+                      in_hunk = True
+                      continue
+                  if line in ('diff --git a/README.md b/README.md', '--- a/README.md', '+++ b/README.md') or line.startswith('index '):
+                      continue
+                  raise SystemExit(f"Unexpected diff header in README.md: {line!r}")
+              if line.startswith('@@ ') or line == r'\ No newline at end of file':
+                  continue
+              if not line.startswith(('+', '-')) or not allowed_line.match(line):
+                  raise SystemExit(f"Unexpected diff line in README.md: {line!r}")
+              norm = re.sub(r'v[0-9]+\.[0-9]+\.[0-9]+', 'vX.Y.Z', line[1:], flags=re.ASCII)
+              if line.startswith('-'):
+                  removed.append(norm)
+              else:
+                  added.append(norm)
+          if not removed or removed != added:
+              raise SystemExit("README.md diff altered non-version text")
+          PY
           fi
 
       - name: Create or update PR for safe fallback updates
+        id: pr
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -52,8 +162,9 @@ jobs:
               r = json.load(f)
           lines = ["Automated daily upstream check detected new compatible release(s):", ""]
           for u in r.get("updated_components", []):
-              lines.append(f"- **{u['name']}**: `{u['from']}` -> `{u['to']}` ({u['url']})")
-          lines.extend(["", "Verified:", "- `bash -n ss-rust.sh`", "- Release asset availability / SHA-256 / `sing-box check -c` smoke tests"])
+              ver_note = u.get("verification") or "verified by upstream-watch"
+              lines.append(f"- **{u['name']}**: `{u['from']}` -> `{u['to']}` ({u['url']}) — {ver_note}")
+          lines.extend(["", "Workflow checks:", "- `bash -n ss-rust.sh`", "- Strict `vX.Y.Z` tag and diff allowlist validation"])
           print("\n".join(lines))
           PY
           )
@@ -81,8 +192,11 @@ jobs:
           fi
 
       - name: Open issues for breaking or advisory alerts
+        id: issues
+        if: always() && steps.apply.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
           gh label create "upstream-alert" --color "d93f0b" --description "Automated upstream release alert" --force 2>/dev/null || true
           gh label create "breaking" --color "b60205" --description "Potential breaking upstream change" --force 2>/dev/null || true
@@ -90,16 +204,31 @@ jobs:
 
           python3 - <<'PY'
           import json
+          import os
+          import re
           import subprocess
 
           with open('/tmp/upstream-report.json', encoding='utf-8') as f:
               report = json.load(f)
 
-          open_titles_raw = subprocess.check_output(
-              ['gh', 'issue', 'list', '--state', 'open', '--limit', '100', '--json', 'title'],
+          repo = os.environ['REPO']
+          raw_items = subprocess.check_output(
+              ['gh', 'api', '--paginate', '--slurp', f'repos/{repo}/issues?state=all&per_page=100'],
               text=True,
           )
-          open_titles = {item['title'] for item in json.loads(open_titles_raw)}
+          pages = json.loads(raw_items)
+          existing_ids = set()
+          existing_titles = set()
+          marker_re = re.compile(r'<!--\s*upstream-watch-id:\s*([^\s>]+)\s*-->')
+          for page in pages:
+              items = page if isinstance(page, list) else [page]
+              for item in items:
+                  if 'pull_request' in item:
+                      continue
+                  existing_titles.add(item.get('title', ''))
+                  body = item.get('body') or ''
+                  for m in marker_re.finditer(body):
+                      existing_ids.add(m.group(1))
 
           alerts = [
               ('upstream-alert,breaking', a) for a in report.get('breaking_alerts', [])
@@ -108,13 +237,20 @@ jobs:
           ]
 
           for labels, alert in alerts:
+              aid = alert.get('id', '')
               title = alert['title']
-              if title in open_titles:
-                  print(f"Issue already open, skipping: {title}")
+              if (aid and aid in existing_ids) or title in existing_titles:
+                  print(f"Alert already recorded (open or closed), skipping: {aid or title}")
                   continue
               subprocess.run(
                   ['gh', 'issue', 'create', '--title', title, '--body', alert['body'], '--label', labels],
                   check=True,
               )
-              open_titles.add(title)
+              if aid:
+                  existing_ids.add(aid)
+              existing_titles.add(title)
           PY
+
+      - name: Fail job if PR creation/update failed
+        if: steps.pr.outcome == 'failure'
+        run: exit 1
