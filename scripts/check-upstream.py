@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -136,15 +137,29 @@ def http_get_json(url: str, github_token: str = "", timeout: int = 20) -> dict[s
     return json.loads(http_get_text(url, headers=headers, timeout=timeout))
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 def http_head_ok(url: str, timeout: int = 10) -> bool:
     req = urllib.request.Request(
         url,
         method="HEAD",
         headers={"User-Agent": "ss-rust-upstream-watch/1.0"},
     )
+    opener = urllib.request.build_opener(_NoRedirectHandler)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return getattr(resp, "status", None) == 200
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return False
     except Exception:
         return False
 
