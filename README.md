@@ -1,6 +1,6 @@
 # ss-rust.sh (v2.2.1 Multi-Protocol Installer)
 
-Production-oriented one-click installer and lifecycle manager for **5 isolated, coexisting proxy & VPN protocols** on Debian and Ubuntu (`x86_64` / `aarch64`), powered by musl / static binaries that work regardless of host `glibc` version (avoiding `GLIBC_2.38 not found` errors on Debian 12 and older systems).
+Production-oriented one-click installer and lifecycle manager for **6 isolated, coexisting proxy & VPN protocols** on Debian and Ubuntu (`x86_64` / `aarch64`), powered by musl / static binaries that work regardless of host `glibc` version (avoiding `GLIBC_2.38 not found` errors on Debian 12 and older systems).
 
 ## Supported Protocols
 
@@ -11,10 +11,11 @@ Production-oriented one-click installer and lifecycle manager for **5 isolated, 
 | **Snell (v6 / v5)** | Official `snell-server` (`v6.0.0` default, `v5.0.1` optional) | `ss-rust-snell.service` | `/etc/ss-rust/snell.conf`, `/etc/ss-rust/snell.meta` | `6160` (TCP/UDP) |
 | **AnyTLS** | Static `sing-box` installed as `ss-rust-anytls` | `ss-rust-anytls.service` | `/etc/ss-rust/anytls.json`, `anytls.crt`, `anytls.key`, `anytls.meta` | `8443` (TCP) |
 | **WireGuard (Multi-Peer)** | Dual-engine: Linux kernel `wg-quick` (`wg-ssrust`, preferred) + static `sing-box` (`ss-rust-anytls`, automatic fallback) | `wg-quick@wg-ssrust.service` *(kernel)* / `ss-rust-wg.service` *(userspace)* | `/etc/wireguard/wg-ssrust.conf` *(kernel)* or `/etc/ss-rust/wg/wg-singbox.json` *(userspace)*, `/etc/ss-rust/wg/{server.meta,peers/*.meta,clients/*.conf}` | `51820` (UDP, MTU `1280`) |
+| **OpenVPN (Multi-Client)** | System `openvpn` + built-in `openssl` ECDSA P-256 PKI (`tun-ssrust`) | `ss-rust-openvpn.service` | `/etc/ss-rust/openvpn/{server.meta,server.conf,nat.sh,pki/*,clients/*.ovpn}` | `1194` (UDP, optional TCP) |
 
 ## Key Design Highlights
 
-- **5 Isolated Coexisting Services**: Deploy any single protocol, any subset, or all 5 side-by-side without disrupting one another. Each protocol has its own config file(s) and systemd unit.
+- **6 Isolated Coexisting Services**: Deploy any single protocol, any subset, or all 6 side-by-side without disrupting one another. Each protocol has its own config file(s) and systemd unit.
 - **Dual-Engine WireGuard**: Probes native Linux kernel WireGuard + `iptables` NAT first (dedicated `wg-ssrust` interface, never colliding with `wg0`), and automatically falls back to userspace WireGuard via the static `sing-box` (`ss-rust-anytls`) binary when kernel modules or NAT tables are unavailable (e.g. restricted containers/VPS).
 - **Least-Privilege Permissions**: `/etc/ss-rust`, `/etc/ss-rust/wg`, `/etc/ss-rust/wg/peers`, `/etc/ss-rust/wg/clients`, and `/etc/wireguard` (when created by the script) use `0700` permissions, and every config, credential, key, metadata, and generated client `.conf` file is written with `0600`.
 - **Port Conflict Prevention**: Enforces port checks across all 5 managed configs AND active host TCP/UDP listeners (`ss`/`netstat`). Reconfiguring a protocol allows keeping its own currently assigned port while rejecting ports in use by other protocols or external processes.
@@ -83,14 +84,26 @@ Interactive capabilities:
 ./ss-rust.sh wg-list           # table of all peers (IPv4, IPv6, PublicKey, .conf path)
 ./ss-rust.sh wg-del iphone     # revokes peer (cannot delete the last remaining peer)
 
+# OpenVPN (default 1194/udp, initial client "client1"; alias "ovpn"):
+# ./ss-rust.sh openvpn [port] [client_name] [udp|tcp]
+./ss-rust.sh openvpn
+./ss-rust.sh openvpn 1194 laptop
+./ss-rust.sh ovpn 443 phone tcp
+
+# OpenVPN multi-client management
+./ss-rust.sh ovpn-add          # auto-names client2, client3, ... and prints inline .ovpn
+./ss-rust.sh ovpn-add ipad     # adds named client "ipad"
+./ss-rust.sh ovpn-list         # table of all clients and .ovpn paths
+./ss-rust.sh ovpn-del ipad     # revokes certificate (updates CRL) and removes client
+
 # Inspect, update & manage
-./ss-rust.sh view [ss|socks|snell|anytls|wg|all] [peer_name]
+./ss-rust.sh view [ss|socks|snell|anytls|wg|openvpn|all] [name]
 ./ss-rust.sh status
 ./ss-rust.sh detect
 ./ss-rust.sh clean-legacy [id|all] [--yes]
 ./ss-rust.sh check-update
-./ss-rust.sh update [ss|socks|snell|anytls|wg|self|all] [--force]
-./ss-rust.sh uninstall [ss|socks|snell|anytls|wg|all]
+./ss-rust.sh update [ss|socks|snell|anytls|wg|openvpn|self|all] [--force]
+./ss-rust.sh uninstall [ss|socks|snell|anytls|wg|openvpn|all]
 ./ss-rust.sh --help
 ```
 
@@ -152,6 +165,13 @@ Interactive capabilities:
   3. Clash (Mihomo) YAML (`type: wireguard`, `pre-shared-key`, `remote-dns-resolve: true`, `udp: true`).
   4. Sing-box `endpoints` JSON (`v1.11+`, `"type": "wireguard"`, `"pre_shared_key"`, `"persistent_keepalive_interval": 25`).
 
+### 6. OpenVPN (Built-in OpenSSL PKI + Multi-Client `.ovpn`)
+
+- **Zero `easy-rsa` dependency**: Uses `openssl` directly to generate a 10-year ECDSA `prime256v1` CA, server certificate, per-client certificates, 2048-bit `tls-crypt` static key, and a 10-year CRL (`crl.pem`), all stored inside `/etc/ss-rust/openvpn/pki/` (`0700`/`0600`).
+- **Isolated TUN & NAT**: Uses dedicated interface `tun-ssrust`, isolated subnet `10.67.67.0/24` (plus `fd42:67:67::/64` when IPv6 is enabled, never overlapping WireGuard's `10.66.66.0/24`), independent `/etc/sysctl.d/99-ss-rust-openvpn.conf`, and systemd-managed `nat.sh up/down` `iptables`/`ip6tables` NAT + MSS clamping rules under `ss-rust-openvpn.service`.
+- **Flexible Port, Transport & Multi-Client**: Supports custom port (default `1194`), transport (`udp` default or `tcp`), and custom client names (default `client1`). Adding/revoking clients updates `crl.pem` immediately; changing port or transport automatically regenerates all `.ovpn` files.
+- **Output**: Self-contained single-file `/etc/ss-rust/openvpn/clients/<client>.ovpn` (`0600`) with inline `<ca>`, `<cert>`, `<key>`, and `<tls-crypt>` blocks ready for OpenVPN Connect, OpenVPN GUI, and Tunnelblick.
+
 ---
 
 ## Installed Files & Permissions
@@ -192,6 +212,7 @@ For automated testing without modifying live host state:
 | `SS_RUST_PUBLIC_IPV6` | *(auto-detected)* | Override public IPv6 in generated share output |
 | `SS_RUST_WG_BACKEND` | `auto` | Force WireGuard backend (`auto`, `kernel`, or `userspace`) |
 | `SS_RUST_WG_SYSCONFDIR` | `/etc/wireguard` | Override kernel WireGuard config directory (`wg-ssrust.conf`) |
+| `SS_RUST_OVPN_BIN` | *(auto-detected)* | Override `openvpn` binary path for sandboxed testing |
 | `SS_RUST_OFFLINE_FALLBACK` | `0` | Set `1` to skip online upstream lookups and use pinned fallback versions |
 | `SS_RUST_UPSTREAM_TIMEOUT` | `12` | Timeout in seconds for upstream version API / web checks |
 | `SS_RUST_LEGACY_ROOT` | *(empty)* | Prefix root path for testing third-party/legacy protocol detection & cleanup safely |

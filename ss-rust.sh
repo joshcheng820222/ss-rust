@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ss-rust.sh - 多协议代理一键管理脚本 (Shadowsocks/SS2022, SOCKS5, Snell v6/v5, AnyTLS, WireGuard)
+# ss-rust.sh - 多协议代理一键管理脚本 (Shadowsocks/SS2022, SOCKS5, Snell v6/v5, AnyTLS, WireGuard, OpenVPN)
 # 基于 musl / 静态编译二进制，兼容各类 Debian / Ubuntu 发行版，无需高版本 glibc。
 set -euo pipefail
 
@@ -107,6 +107,24 @@ WG_SUBNET_V6="fd42:66:66::"
 WG_DEFAULT_PORT="51820"
 WG_DEFAULT_MTU="1280"
 
+OVPN_DIR="${CFGDIR}/openvpn"
+OVPN_PKI_DIR="${OVPN_DIR}/pki"
+OVPN_CLIENTS_DIR="${OVPN_DIR}/clients"
+OVPN_SERVER_META="${OVPN_DIR}/server.meta"
+OVPN_SERVER_CFG="${OVPN_DIR}/server.conf"
+OVPN_NAT_SCRIPT="${OVPN_DIR}/nat.sh"
+OVPN_UNIT_NAME="ss-rust-openvpn.service"
+OVPN_UNIT="${UNITDIR}/${OVPN_UNIT_NAME}"
+OVPN_SYSCTL_FILE="/etc/sysctl.d/99-ss-rust-openvpn.conf"
+OVPN_IFACE="tun-ssrust"
+OVPN_SUBNET_V4="10.67.67.0"
+OVPN_SUBNET_MASK_V4="255.255.255.0"
+OVPN_SUBNET_CIDR_V4="10.67.67.0/24"
+OVPN_SUBNET_CIDR_V6="fd42:67:67::/64"
+OVPN_DEFAULT_PORT="1194"
+OVPN_DEFAULT_PROTO="udp"
+OVPN_BIN_OVERRIDE="${SS_RUST_OVPN_BIN:-}"
+
 METHODS=(
   aes-128-gcm
   aes-256-gcm
@@ -170,6 +188,12 @@ ensure_wg_dirs() {
   ensure_cfgdir
   install -d -m 0700 "$WG_DIR" "$WG_PEERS_DIR" "$WG_CLIENTS_DIR"
   chmod 0700 "$WG_DIR" "$WG_PEERS_DIR" "$WG_CLIENTS_DIR"
+}
+
+ensure_openvpn_dirs() {
+  ensure_cfgdir
+  install -d -m 0700 "$OVPN_DIR" "$OVPN_PKI_DIR" "$OVPN_CLIENTS_DIR"
+  chmod 0700 "$OVPN_DIR" "$OVPN_PKI_DIR" "$OVPN_CLIENTS_DIR"
 }
 
 write_wg_kernel_file() {
@@ -439,6 +463,18 @@ valid_wg_mtu() {
   [[ $m =~ ^[0-9]+$ ]] && (( m >= 1280 && m <= 1500 ))
 }
 
+valid_openvpn_client_name() {
+  local n=${1:-} low
+  [[ $n =~ ^[A-Za-z0-9_-]{1,32}$ ]] || return 1
+  low=$(printf '%s' "$n" | tr '[:upper:]' '[:lower:]')
+  [[ $low != "server" && $low != "ca" ]]
+}
+
+valid_openvpn_proto() {
+  local p=${1:-}
+  [[ $p == "udp" || $p == "tcp" ]]
+}
+
 validate_safe_credential() {
   local val=$1 label=${2:-凭据} trimmed
   trimmed=$(printf '%s' "$val" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
@@ -642,6 +678,10 @@ config_port_for() {
       [[ -f $WG_SERVER_META ]] || return 0
       meta_get "$WG_SERVER_META" WG_PORT
       ;;
+    openvpn)
+      [[ -f $OVPN_SERVER_META ]] || return 0
+      meta_get "$OVPN_SERVER_META" OVPN_PORT
+      ;;
   esac
 }
 
@@ -652,6 +692,7 @@ default_port_for() {
     snell) printf '6160' ;;
     anytls) printf '8443' ;;
     wg) printf '%s' "$WG_DEFAULT_PORT" ;;
+    openvpn) printf '%s' "$OVPN_DEFAULT_PORT" ;;
   esac
 }
 
@@ -662,6 +703,7 @@ proto_display_name() {
     snell) printf 'Snell' ;;
     anytls) printf 'AnyTLS' ;;
     wg) printf 'WireGuard' ;;
+    openvpn) printf 'OpenVPN' ;;
   esac
 }
 
@@ -716,7 +758,7 @@ port_conflict_reason() {
     echo "端口必须是 1-65535 的整数."
     return 1
   fi
-  for p in ss socks snell anytls wg; do
+  for p in ss socks snell anytls wg openvpn; do
     p_port=$(config_port_for "$p" || true)
     [[ -n $p_port ]] || continue
     if [[ $p == "$self_proto" ]]; then
@@ -799,6 +841,7 @@ unit_name_for() {
         printf '%s' "$WG_USERSPACE_UNIT_NAME"
       fi
       ;;
+    openvpn) printf '%s' "$OVPN_UNIT_NAME" ;;
   esac
 }
 
@@ -852,6 +895,11 @@ proto_installed() {
         userspace) [[ -x $ANYTLS_BIN && -f $WG_SINGBOX_CFG ]] ;;
         *) return 1 ;;
       esac
+      ;;
+    openvpn)
+      [[ -f $OVPN_SERVER_META && -f $OVPN_SERVER_CFG \
+        && -f "${OVPN_PKI_DIR}/ca.crt" && -f "${OVPN_PKI_DIR}/server.crt" \
+        && -f "${OVPN_PKI_DIR}/server.key" && -f "${OVPN_PKI_DIR}/tls-crypt.key" ]]
       ;;
   esac
 }
@@ -980,6 +1028,11 @@ service_owns_listening_port() {
 
   main_pid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)
   [[ $main_pid =~ ^[1-9][0-9]*$ ]] || { LAST_PORT_VERIFY_REASON="missing_main_pid"; return 1; }
+  local ovpn_proto=""
+  if [[ $proto == "openvpn" ]]; then
+    ovpn_proto=$(meta_get "$OVPN_SERVER_META" OVPN_PROTO)
+    [[ -n $ovpn_proto ]] || ovpn_proto=$OVPN_DEFAULT_PROTO
+  fi
   if command -v ss >/dev/null 2>&1; then
     ss_out=$(ss -H -tulnp 2>/dev/null || true)
     if printf '%s\n' "$ss_out" | grep -q 'users:('; then
@@ -988,6 +1041,10 @@ service_owns_listening_port() {
         [[ $line == *"pid=${main_pid},"* || $line == *"pid=${main_pid})"* ]] || continue
         proto_col=$(printf '%s\n' "$line" | awk '{print $1}')
         [[ $proto == "anytls" && $proto_col != tcp* ]] && continue
+        if [[ $proto == "openvpn" ]]; then
+          [[ $ovpn_proto == "udp" && $proto_col != udp* ]] && continue
+          [[ $ovpn_proto == "tcp" && $proto_col != tcp* ]] && continue
+        fi
         lp=$(printf '%s\n' "$line" | awk '{print $5}')
         lp=${lp##*:}
         lp=${lp%%\%*}
@@ -999,7 +1056,11 @@ service_owns_listening_port() {
   fi
   if command -v lsof >/dev/null 2>&1; then
     pid_info_seen=1
-    if lsof -nP -a -p "$main_pid" -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+    if [[ $proto == "openvpn" && $ovpn_proto == "udp" ]]; then
+      if lsof -nP -a -p "$main_pid" -iUDP:"$port" >/dev/null 2>&1; then
+        return 0
+      fi
+    elif lsof -nP -a -p "$main_pid" -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
       return 0
     fi
   fi
@@ -1649,6 +1710,14 @@ wg_kernel_apt_installed() {
 
 wg_kernel_apt_candidate() {
   apt-cache policy wireguard-tools 2>/dev/null | awk '/Candidate:/ {print $2; exit}' | tr -d ' \r\n' || true
+}
+
+openvpn_apt_installed() {
+  dpkg-query -W -f='${Version}\n' openvpn 2>/dev/null | tr -d ' \r\n' || true
+}
+
+openvpn_apt_candidate() {
+  apt-cache policy openvpn 2>/dev/null | awk '/Candidate:/ {print $2; exit}' | tr -d ' \r\n' || true
 }
 
 # ==========================================================
@@ -2981,6 +3050,748 @@ view_wg() {
 }
 
 # ==========================================================
+# OpenVPN (内置 OpenSSL PKI + 多客户端 .ovpn)
+# ==========================================================
+resolve_openvpn_bin() {
+  if [[ -n $OVPN_BIN_OVERRIDE ]]; then
+    printf '%s' "$OVPN_BIN_OVERRIDE"
+    return 0
+  fi
+  local bin=""
+  bin=$(command -v openvpn 2>/dev/null || true)
+  if [[ -n $bin ]]; then
+    printf '%s' "$bin"
+    return 0
+  fi
+  if [[ $SKIP_SYSTEMD == "1" ]]; then
+    printf '/usr/sbin/openvpn'
+    return 0
+  fi
+  note "正在安装 openvpn..."
+  ensure_pkg openvpn || die "未安装 openvpn 且自动安装失败."
+  bin=$(command -v openvpn 2>/dev/null || true)
+  [[ -n $bin ]] || die "安装 openvpn 后仍未找到可执行文件."
+  printf '%s' "$bin"
+}
+
+openvpn_configure_sysctl() {
+  [[ $SKIP_SYSTEMD == "1" ]] && return 0
+  local has_v6=$1
+  install -d -m 0755 "$(dirname "$OVPN_SYSCTL_FILE")"
+  {
+    echo "net.ipv4.ip_forward=1"
+    [[ $has_v6 == "1" ]] && echo "net.ipv6.conf.all.forwarding=1"
+  } > "$OVPN_SYSCTL_FILE"
+  chmod 0644 "$OVPN_SYSCTL_FILE"
+  command -v sysctl >/dev/null 2>&1 && sysctl --system >/dev/null 2>&1 || true
+}
+
+openvpn_client_meta_path() {
+  local name=$1
+  valid_openvpn_client_name "$name" || die "无效的 Client 名称: ${name} (仅允许 1-32 位字母、数字、下划线或短横线，且不能为 server/ca)."
+  printf '%s/%s.meta' "$OVPN_CLIENTS_DIR" "$name"
+}
+
+openvpn_client_ovpn_path() {
+  local name=$1
+  valid_openvpn_client_name "$name" || die "无效的 Client 名称: ${name}"
+  printf '%s/%s.ovpn' "$OVPN_CLIENTS_DIR" "$name"
+}
+
+openvpn_client_exists() {
+  local name=$1
+  valid_openvpn_client_name "$name" || return 1
+  [[ -f "${OVPN_CLIENTS_DIR}/${name}.meta" ]]
+}
+
+openvpn_list_client_names() {
+  [[ -d $OVPN_CLIENTS_DIR ]] || return 0
+  local prev_nullglob f cname cseq rows=()
+  prev_nullglob=$(shopt -p nullglob || true)
+  shopt -s nullglob
+  for f in "${OVPN_CLIENTS_DIR}"/*.meta; do
+    cname=$(meta_get "$f" CLIENT_NAME)
+    cseq=$(meta_get "$f" CLIENT_SEQ)
+    [[ -n $cname ]] || continue
+    [[ $cseq =~ ^[0-9]+$ ]] || cseq=999999
+    rows+=("${cseq}:${cname}")
+  done
+  eval "$prev_nullglob"
+  (( ${#rows[@]} > 0 )) || return 0
+  printf '%s\n' "${rows[@]}" | sort -t: -k1,1n -k2,2 | cut -d: -f2-
+}
+
+openvpn_client_count() {
+  local names
+  names=$(openvpn_list_client_names || true)
+  if [[ -z $names ]]; then
+    printf '0'
+  else
+    printf '%s\n' "$names" | wc -l | tr -d ' '
+  fi
+}
+
+openvpn_next_client_seq() {
+  local prev_nullglob f seq max_seq=0
+  prev_nullglob=$(shopt -p nullglob || true)
+  shopt -s nullglob
+  if [[ -d $OVPN_CLIENTS_DIR ]]; then
+    for f in "${OVPN_CLIENTS_DIR}"/*.meta; do
+      seq=$(meta_get "$f" CLIENT_SEQ)
+      if [[ $seq =~ ^[0-9]+$ ]] && (( seq > max_seq )); then
+        max_seq=$seq
+      fi
+    done
+  fi
+  eval "$prev_nullglob"
+  printf '%s' "$((max_seq + 1))"
+}
+
+openvpn_next_auto_client_name() {
+  local n=1 cand
+  while true; do
+    cand="client${n}"
+    if ! openvpn_client_exists "$cand"; then
+      printf '%s' "$cand"
+      return 0
+    fi
+    ((n++))
+  done
+}
+
+read_openvpn_server_meta() {
+  [[ -f $OVPN_SERVER_META ]] || die "未找到 OpenVPN 服务端元数据: ${OVPN_SERVER_META}"
+  ovpn_port=$(meta_get "$OVPN_SERVER_META" OVPN_PORT)
+  ovpn_proto=$(meta_get "$OVPN_SERVER_META" OVPN_PROTO)
+  ovpn_has_ipv6=$(meta_get "$OVPN_SERVER_META" OVPN_HAS_IPV6)
+  ovpn_egress_if4=$(meta_get "$OVPN_SERVER_META" OVPN_EGRESS_IF4)
+  ovpn_egress_if6=$(meta_get "$OVPN_SERVER_META" OVPN_EGRESS_IF6)
+  ovpn_bin=$(meta_get "$OVPN_SERVER_META" OVPN_BIN)
+  [[ -n $ovpn_proto ]] || ovpn_proto=$OVPN_DEFAULT_PROTO
+  [[ -n $ovpn_has_ipv6 ]] || ovpn_has_ipv6="0"
+  [[ -n $ovpn_bin ]] || ovpn_bin=$(resolve_openvpn_bin)
+}
+
+write_openvpn_server_meta() {
+  ensure_openvpn_dirs
+  write_secret_file "$OVPN_SERVER_META" <<EOF
+OVPN_PORT=${ovpn_port}
+OVPN_PROTO=${ovpn_proto}
+OVPN_HAS_IPV6=${ovpn_has_ipv6}
+OVPN_EGRESS_IF4=${ovpn_egress_if4}
+OVPN_EGRESS_IF6=${ovpn_egress_if6}
+OVPN_BIN=${ovpn_bin}
+EOF
+}
+
+read_openvpn_client_meta() {
+  local meta_file
+  meta_file=$(openvpn_client_meta_path "$1")
+  [[ -f $meta_file ]] || die "OpenVPN Client '${1}' 不存在."
+  ovpn_client_name=$(meta_get "$meta_file" CLIENT_NAME)
+  ovpn_client_seq=$(meta_get "$meta_file" CLIENT_SEQ)
+  ovpn_client_created=$(meta_get "$meta_file" CLIENT_CREATED)
+}
+
+write_openvpn_client_meta() {
+  local meta_file
+  meta_file=$(openvpn_client_meta_path "$ovpn_client_name")
+  ensure_openvpn_dirs
+  write_secret_file "$meta_file" <<EOF
+CLIENT_NAME=${ovpn_client_name}
+CLIENT_SEQ=${ovpn_client_seq}
+CLIENT_CREATED=${ovpn_client_created}
+EOF
+}
+
+openvpn_write_openssl_cnf() {
+  ensure_openvpn_dirs
+  install -d -m 0700 "${OVPN_PKI_DIR}/certs"
+  write_secret_file "${OVPN_PKI_DIR}/openssl.cnf" <<EOF
+[ ca ]
+default_ca = CA_default
+
+[ CA_default ]
+dir               = ${OVPN_PKI_DIR}
+database          = \$dir/index.txt
+new_certs_dir     = \$dir/certs
+certificate       = \$dir/ca.crt
+serial            = \$dir/serial
+crlnumber         = \$dir/crlnumber
+private_key       = \$dir/ca.key
+RANDFILE          = \$dir/.rand
+default_days      = 3650
+default_crl_days  = 3650
+default_md        = sha256
+preserve          = no
+policy            = policy_loose
+unique_subject    = no
+
+[ policy_loose ]
+commonName = supplied
+
+[ req ]
+distinguished_name = req_distinguished_name
+prompt             = no
+
+[ req_distinguished_name ]
+CN = ss-rust-openvpn
+
+[ ca_ext ]
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always,issuer
+basicConstraints       = critical, CA:true
+keyUsage               = critical, digitalSignature, cRLSign, keyCertSign
+
+[ server_ext ]
+basicConstraints       = CA:FALSE
+nsCertType             = server
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid,issuer:always
+keyUsage               = critical, digitalSignature, keyEncipherment
+extendedKeyUsage       = serverAuth
+
+[ client_ext ]
+basicConstraints       = CA:FALSE
+nsCertType             = client
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid,issuer:always
+keyUsage               = critical, digitalSignature
+extendedKeyUsage       = clientAuth
+EOF
+}
+
+openvpn_gen_tls_crypt_key() {
+  ensure_openssl
+  local hex
+  hex=$(openssl rand -hex 256) || die "生成 OpenVPN tls-crypt 密钥失败."
+  [[ ${#hex} -eq 512 ]] || die "生成 OpenVPN tls-crypt 密钥长度异常."
+  {
+    echo "#"
+    echo "# 2048 bit OpenVPN static key"
+    echo "#"
+    echo "-----BEGIN OpenVPN Static key V1-----"
+    printf '%s\n' "$hex" | fold -w 32
+    echo "-----END OpenVPN Static key V1-----"
+  } | write_secret_file "${OVPN_PKI_DIR}/tls-crypt.key"
+}
+
+openvpn_refresh_crl() {
+  ensure_openssl
+  local cnf="${OVPN_PKI_DIR}/openssl.cnf"
+  [[ -f $cnf ]] || openvpn_write_openssl_cnf
+  local tmp_crl
+  tmp_crl=$(mktemp "${OVPN_PKI_DIR}/.crl.tmp.XXXXXX")
+  if ! (
+    umask 077
+    openssl ca -batch -config "$cnf" -gencrl -out "$tmp_crl" >/dev/null 2>&1
+  ); then
+    rm -f "$tmp_crl"
+    die "生成 OpenVPN CRL 吊销列表失败."
+  fi
+  chmod 0600 "$tmp_crl"
+  mv -f "$tmp_crl" "${OVPN_PKI_DIR}/crl.pem"
+}
+
+openvpn_init_pki() {
+  ensure_openssl
+  ensure_openvpn_dirs
+  openvpn_write_openssl_cnf
+  local cnf="${OVPN_PKI_DIR}/openssl.cnf"
+
+  [[ -f "${OVPN_PKI_DIR}/index.txt" ]] || : > "${OVPN_PKI_DIR}/index.txt"
+  chmod 0600 "${OVPN_PKI_DIR}/index.txt"
+  [[ -f "${OVPN_PKI_DIR}/index.txt.attr" ]] || printf 'unique_subject = no\n' | write_secret_file "${OVPN_PKI_DIR}/index.txt.attr"
+  [[ -f "${OVPN_PKI_DIR}/serial" ]] || printf '01\n' | write_secret_file "${OVPN_PKI_DIR}/serial"
+  [[ -f "${OVPN_PKI_DIR}/crlnumber" ]] || printf '01\n' | write_secret_file "${OVPN_PKI_DIR}/crlnumber"
+
+  if [[ ! -f "${OVPN_PKI_DIR}/ca.key" || ! -f "${OVPN_PKI_DIR}/ca.crt" ]]; then
+    (
+      umask 077
+      openssl ecparam -name prime256v1 -genkey -noout -out "${OVPN_PKI_DIR}/ca.key" >/dev/null 2>&1
+      openssl req -new -x509 -days 3650 -sha256 \
+        -key "${OVPN_PKI_DIR}/ca.key" \
+        -out "${OVPN_PKI_DIR}/ca.crt" \
+        -subj "/CN=ss-rust-openvpn-ca" \
+        -config "$cnf" -extensions ca_ext >/dev/null 2>&1
+    ) || die "生成 OpenVPN CA 证书失败."
+    chmod 0600 "${OVPN_PKI_DIR}/ca.key" "${OVPN_PKI_DIR}/ca.crt"
+  fi
+
+  if [[ ! -f "${OVPN_PKI_DIR}/server.key" || ! -f "${OVPN_PKI_DIR}/server.crt" ]]; then
+    local srv_csr="${OVPN_PKI_DIR}/server.csr"
+    (
+      umask 077
+      openssl ecparam -name prime256v1 -genkey -noout -out "${OVPN_PKI_DIR}/server.key" >/dev/null 2>&1
+      openssl req -new -sha256 \
+        -key "${OVPN_PKI_DIR}/server.key" \
+        -out "$srv_csr" \
+        -subj "/CN=server" >/dev/null 2>&1
+      openssl ca -batch -config "$cnf" -extensions server_ext \
+        -in "$srv_csr" -out "${OVPN_PKI_DIR}/server.crt" >/dev/null 2>&1
+    ) || { rm -f "$srv_csr"; die "签发 OpenVPN 服务端证书失败."; }
+    rm -f "$srv_csr"
+    chmod 0600 "${OVPN_PKI_DIR}/server.key" "${OVPN_PKI_DIR}/server.crt"
+  fi
+
+  if [[ ! -f "${OVPN_PKI_DIR}/tls-crypt.key" ]]; then
+    openvpn_gen_tls_crypt_key
+  fi
+
+  if [[ ! -f "${OVPN_PKI_DIR}/crl.pem" ]]; then
+    openvpn_refresh_crl
+  fi
+}
+
+openvpn_issue_client_cert() {
+  local name=$1
+  valid_openvpn_client_name "$name" || die "无效的 Client 名称: ${name}"
+  ensure_openssl
+  local cnf="${OVPN_PKI_DIR}/openssl.cnf"
+  local ckey="${OVPN_PKI_DIR}/${name}.key"
+  local ccsr="${OVPN_PKI_DIR}/${name}.csr"
+  local ccrt="${OVPN_PKI_DIR}/${name}.crt"
+  (
+    umask 077
+    openssl ecparam -name prime256v1 -genkey -noout -out "$ckey" >/dev/null 2>&1
+    openssl req -new -sha256 -key "$ckey" -out "$ccsr" -subj "/CN=${name}" >/dev/null 2>&1
+    openssl ca -batch -config "$cnf" -extensions client_ext -in "$ccsr" -out "$ccrt" >/dev/null 2>&1
+  ) || { rm -f "$ckey" "$ccsr" "$ccrt"; die "签发 OpenVPN 客户端证书 '${name}' 失败."; }
+  rm -f "$ccsr"
+  chmod 0600 "$ckey" "$ccrt"
+}
+
+openvpn_revoke_client_cert() {
+  local name=$1
+  local cnf="${OVPN_PKI_DIR}/openssl.cnf"
+  local ccrt="${OVPN_PKI_DIR}/${name}.crt"
+  local ckey="${OVPN_PKI_DIR}/${name}.key"
+  if [[ -f $ccrt ]]; then
+    ensure_openssl
+    openssl ca -batch -config "$cnf" -revoke "$ccrt" >/dev/null 2>&1 || true
+    openvpn_refresh_crl
+  fi
+  rm -f "$ccrt" "$ckey"
+}
+
+openvpn_render_nat_script() {
+  read_openvpn_server_meta
+  ensure_openvpn_dirs
+  local tmp
+  tmp=$(mktemp "${OVPN_DIR}/.nat.tmp.XXXXXX")
+  cat > "$tmp" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+ACTION=\${1:-up}
+IFACE="${OVPN_IFACE}"
+SUBNET_V4="${OVPN_SUBNET_CIDR_V4}"
+SUBNET_V6="${OVPN_SUBNET_CIDR_V6}"
+HAS_V6="${ovpn_has_ipv6}"
+EG4="${ovpn_egress_if4}"
+EG6="${ovpn_egress_if6}"
+
+[[ -n \$EG4 ]] || EG4=\$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i=="dev"){print \$(i+1); exit}}' || true)
+if [[ \$HAS_V6 == "1" && -z \$EG6 ]]; then
+  EG6=\$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i=="dev"){print \$(i+1); exit}}' || true)
+fi
+
+ipt_add() {
+  local bin=\$1; shift
+  "\$bin" -C "\$@" 2>/dev/null || "\$bin" -A "\$@" 2>/dev/null || true
+}
+
+ipt_del() {
+  local bin=\$1; shift
+  while "\$bin" -C "\$@" 2>/dev/null; do
+    "\$bin" -D "\$@" 2>/dev/null || break
+  done
+}
+
+if [[ \$ACTION == "up" ]]; then
+  if command -v iptables >/dev/null 2>&1 && [[ -n \$EG4 ]]; then
+    ipt_add iptables -t nat POSTROUTING -s "\$SUBNET_V4" -o "\$EG4" -j MASQUERADE
+    ipt_add iptables FORWARD -i "\$IFACE" -o "\$EG4" -j ACCEPT
+    ipt_add iptables FORWARD -i "\$EG4" -o "\$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    ipt_add iptables -t mangle FORWARD -i "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    ipt_add iptables -t mangle FORWARD -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+  fi
+  if [[ \$HAS_V6 == "1" ]] && command -v ip6tables >/dev/null 2>&1 && [[ -n \$EG6 ]]; then
+    ipt_add ip6tables -t nat POSTROUTING -s "\$SUBNET_V6" -o "\$EG6" -j MASQUERADE
+    ipt_add ip6tables FORWARD -i "\$IFACE" -o "\$EG6" -j ACCEPT
+    ipt_add ip6tables FORWARD -i "\$EG6" -o "\$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    ipt_add ip6tables -t mangle FORWARD -i "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    ipt_add ip6tables -t mangle FORWARD -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+  fi
+else
+  if command -v iptables >/dev/null 2>&1 && [[ -n \$EG4 ]]; then
+    ipt_del iptables -t nat POSTROUTING -s "\$SUBNET_V4" -o "\$EG4" -j MASQUERADE
+    ipt_del iptables FORWARD -i "\$IFACE" -o "\$EG4" -j ACCEPT
+    ipt_del iptables FORWARD -i "\$EG4" -o "\$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    ipt_del iptables -t mangle FORWARD -i "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    ipt_del iptables -t mangle FORWARD -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+  fi
+  if [[ \$HAS_V6 == "1" ]] && command -v ip6tables >/dev/null 2>&1 && [[ -n \$EG6 ]]; then
+    ipt_del ip6tables -t nat POSTROUTING -s "\$SUBNET_V6" -o "\$EG6" -j MASQUERADE
+    ipt_del ip6tables FORWARD -i "\$IFACE" -o "\$EG6" -j ACCEPT
+    ipt_del ip6tables FORWARD -i "\$EG6" -o "\$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    ipt_del ip6tables -t mangle FORWARD -i "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    ipt_del ip6tables -t mangle FORWARD -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+  fi
+fi
+EOF
+  chmod 0700 "$tmp"
+  mv -f "$tmp" "$OVPN_NAT_SCRIPT"
+}
+
+openvpn_render_server_config() {
+  read_openvpn_server_meta
+  ensure_openvpn_dirs
+  local proto_line
+  if [[ $ovpn_proto == "tcp" ]]; then
+    if [[ $ovpn_has_ipv6 == "1" ]]; then
+      proto_line="proto tcp6-server"
+    else
+      proto_line="proto tcp-server"
+    fi
+  else
+    if [[ $ovpn_has_ipv6 == "1" ]]; then
+      proto_line="proto udp6"
+    else
+      proto_line="proto udp"
+    fi
+  fi
+
+  {
+    echo "# Managed by ss-rust.sh"
+    echo "port ${ovpn_port}"
+    echo "${proto_line}"
+    echo "dev ${OVPN_IFACE}"
+    echo "dev-type tun"
+    echo "topology subnet"
+    echo "server ${OVPN_SUBNET_V4} ${OVPN_SUBNET_MASK_V4}"
+    if [[ $ovpn_has_ipv6 == "1" ]]; then
+      echo "server-ipv6 ${OVPN_SUBNET_CIDR_V6}"
+      echo 'push "redirect-gateway def1 ipv6 bypass-dhcp"'
+      echo 'push "route-ipv6 2000::/3"'
+    else
+      echo 'push "redirect-gateway def1 bypass-dhcp"'
+    fi
+    echo 'push "dhcp-option DNS 1.1.1.1"'
+    echo 'push "dhcp-option DNS 8.8.8.8"'
+    echo "ca ${OVPN_PKI_DIR}/ca.crt"
+    echo "cert ${OVPN_PKI_DIR}/server.crt"
+    echo "key ${OVPN_PKI_DIR}/server.key"
+    echo "dh none"
+    echo "ecdh-curve prime256v1"
+    echo "tls-crypt ${OVPN_PKI_DIR}/tls-crypt.key"
+    echo "crl-verify ${OVPN_PKI_DIR}/crl.pem"
+    echo "tls-server"
+    echo "tls-version-min 1.2"
+    echo "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"
+    echo "data-ciphers-fallback AES-256-GCM"
+    echo "auth SHA256"
+    echo "keepalive 10 60"
+    echo "persist-key"
+    echo "persist-tun"
+    if [[ $ovpn_proto == "udp" ]]; then
+      echo "explicit-exit-notify 1"
+    fi
+    echo "verb 3"
+    echo "mute 20"
+  } | write_secret_file "$OVPN_SERVER_CFG"
+}
+
+openvpn_write_unit() {
+  read_openvpn_server_meta
+  install -d -m 0755 "$UNITDIR"
+  cat > "$OVPN_UNIT" <<EOF
+[Unit]
+Description=OpenVPN Server (ss-rust.sh)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+LimitNOFILE=51200
+Type=simple
+User=root
+Restart=on-failure
+RestartSec=5s
+ExecStartPre=${OVPN_NAT_SCRIPT} up
+ExecStart=${ovpn_bin} --config ${OVPN_SERVER_CFG}
+ExecStopPost=${OVPN_NAT_SCRIPT} down
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+openvpn_render_client_ovpn() {
+  local target_client=$1 host_ip=${2:-}
+  read_openvpn_server_meta
+  read_openvpn_client_meta "$target_client"
+  if [[ -z $host_ip ]]; then
+    host_ip=$(get_ip4)
+    [[ $host_ip == IPv4_Error ]] && host_ip=$(get_ip6)
+    [[ $host_ip == IPv6_Error || -z $host_ip ]] && host_ip="YOUR_SERVER_IP"
+  fi
+  local ovpn_file c_proto
+  ovpn_file=$(openvpn_client_ovpn_path "$ovpn_client_name")
+  if [[ $ovpn_proto == "tcp" ]]; then
+    c_proto="tcp-client"
+  else
+    c_proto="udp"
+  fi
+  {
+    echo "# OpenVPN Client Profile (${ovpn_client_name}) - Generated by ss-rust.sh"
+    echo "client"
+    echo "dev tun"
+    echo "proto ${c_proto}"
+    echo "remote ${host_ip} ${ovpn_port}"
+    echo "resolv-retry infinite"
+    echo "nobind"
+    echo "persist-key"
+    echo "persist-tun"
+    echo "remote-cert-tls server"
+    echo "tls-version-min 1.2"
+    echo "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"
+    echo "data-ciphers-fallback AES-256-GCM"
+    echo "auth SHA256"
+    echo "setenv opt block-outside-dns"
+    if [[ $ovpn_proto == "udp" ]]; then
+      echo "explicit-exit-notify 1"
+    fi
+    echo "verb 3"
+    echo "<ca>"
+    cat "${OVPN_PKI_DIR}/ca.crt"
+    echo "</ca>"
+    echo "<cert>"
+    openssl x509 -in "${OVPN_PKI_DIR}/${ovpn_client_name}.crt" 2>/dev/null || cat "${OVPN_PKI_DIR}/${ovpn_client_name}.crt"
+    echo "</cert>"
+    echo "<key>"
+    cat "${OVPN_PKI_DIR}/${ovpn_client_name}.key"
+    echo "</key>"
+    echo "<tls-crypt>"
+    cat "${OVPN_PKI_DIR}/tls-crypt.key"
+    echo "</tls-crypt>"
+  } | write_secret_file "$ovpn_file"
+}
+
+openvpn_render_all_client_ovpns() {
+  local host_ip cname
+  host_ip=$(get_ip4)
+  [[ $host_ip == IPv4_Error ]] && host_ip=$(get_ip6)
+  [[ $host_ip == IPv6_Error || -z $host_ip ]] && host_ip="YOUR_SERVER_IP"
+  while IFS= read -r cname; do
+    [[ -n $cname ]] || continue
+    openvpn_render_client_ovpn "$cname" "$host_ip"
+  done < <(openvpn_list_client_names)
+}
+
+install_openvpn_core() {
+  local port=$1 init_client=${2:-} proto=${3:-$OVPN_DEFAULT_PROTO}
+  assert_port_available "$port" openvpn
+  valid_openvpn_proto "$proto" || die "无效的 OpenVPN 传输协议: ${proto} (仅支持 udp 或 tcp)."
+  local explicit_client=0
+  if [[ -n $init_client ]]; then
+    explicit_client=1
+    valid_openvpn_client_name "$init_client" || die "无效的 Client 名称: ${init_client} (仅允许 1-32 位字母、数字、下划线或短横线，且不能为 server/ca)."
+  else
+    init_client="client1"
+  fi
+
+  local bin
+  bin=$(resolve_openvpn_bin)
+  if [[ $SKIP_SYSTEMD != "1" ]] && ! command -v iptables >/dev/null 2>&1; then
+    ensure_pkg iptables || note "未安装 iptables，OpenVPN 出口 NAT 可能无法自动配置."
+  fi
+
+  local has_v6=0
+  has_ipv6 && has_v6=1
+  openvpn_configure_sysctl "$has_v6"
+
+  local eg4="" eg6=""
+  eg4=$(wg_detect_egress_if4)
+  [[ $has_v6 == "1" ]] && eg6=$(wg_detect_egress_if6)
+
+  ovpn_port=$port
+  ovpn_proto=$proto
+  ovpn_has_ipv6=$has_v6
+  ovpn_egress_if4=$eg4
+  ovpn_egress_if6=$eg6
+  ovpn_bin=$bin
+  write_openvpn_server_meta
+
+  openvpn_init_pki
+
+  if (( $(openvpn_client_count) == 0 )); then
+    openvpn_issue_client_cert "$init_client"
+    ovpn_client_name=$init_client
+    ovpn_client_seq=$(openvpn_next_client_seq)
+    ovpn_client_created=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    write_openvpn_client_meta
+  elif (( explicit_client == 1 )) && ! openvpn_client_exists "$init_client"; then
+    openvpn_issue_client_cert "$init_client"
+    ovpn_client_name=$init_client
+    ovpn_client_seq=$(openvpn_next_client_seq)
+    ovpn_client_created=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    write_openvpn_client_meta
+  fi
+
+  openvpn_render_nat_script
+  openvpn_render_server_config
+  openvpn_render_all_client_ovpns
+  openvpn_write_unit
+
+  firewall_open "$port" "$proto"
+  systemd_apply_and_verify openvpn "$port"
+
+  local ccount
+  ccount=$(openvpn_client_count)
+  hr
+  echo -e " OpenVPN 已部署"
+  echo -e " 端口    ：$(gn "${port}/${proto}")"
+  echo -e " 网卡    ：$(gn "$OVPN_IFACE")"
+  echo -e " 子网    ：$(gn "$OVPN_SUBNET_CIDR_V4")"
+  echo -e " 客户端数：$(gn "$ccount")"
+  hr
+}
+
+openvpn_add_client_core() {
+  proto_installed openvpn || die "OpenVPN 尚未安装，请先安装 OpenVPN."
+  local name=${1:-}
+  if [[ -z $name ]]; then
+    name=$(openvpn_next_auto_client_name)
+  fi
+  valid_openvpn_client_name "$name" || die "无效的 Client 名称: ${name} (仅允许 1-32 位字母、数字、下划线或短横线，且不能为 server/ca)."
+  if openvpn_client_exists "$name"; then
+    die "Client '${name}' 已存在，请更换名称."
+  fi
+
+  openvpn_issue_client_cert "$name"
+  ovpn_client_name=$name
+  ovpn_client_seq=$(openvpn_next_client_seq)
+  ovpn_client_created=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  write_openvpn_client_meta
+  openvpn_render_client_ovpn "$name"
+
+  OVPN_LAST_ADDED_CLIENT=$name
+  info "已新增 OpenVPN 客户端: ${name} ($(openvpn_client_ovpn_path "$name"))"
+}
+
+openvpn_del_client_core() {
+  proto_installed openvpn || die "OpenVPN 尚未安装."
+  local name=${1:-}
+  [[ -n $name ]] || die "请指定要吊销删除的 Client 名称 (用法: ./ss-rust.sh ovpn-del <client_name>)."
+  valid_openvpn_client_name "$name" || die "无效的 Client 名称: ${name}"
+  openvpn_client_exists "$name" || die "Client '${name}' 不存在."
+
+  local cnt
+  cnt=$(openvpn_client_count)
+  if (( cnt <= 1 )); then
+    die "不能删除最后一个 Client '${name}'；如需彻底移除请执行 ./ss-rust.sh uninstall openvpn 或先新增其他 Client."
+  fi
+
+  openvpn_revoke_client_cert "$name"
+  rm -f "$(openvpn_client_meta_path "$name")" "$(openvpn_client_ovpn_path "$name")"
+  info "已吊销并删除 OpenVPN 客户端: ${name} (CRL 已更新)"
+}
+
+openvpn_update_port() {
+  local new_port=$1
+  proto_installed openvpn || die "OpenVPN 尚未安装."
+  assert_port_available "$new_port" openvpn
+  read_openvpn_server_meta
+  ovpn_port=$new_port
+  write_openvpn_server_meta
+  openvpn_render_server_config
+  openvpn_render_all_client_ovpns
+  firewall_open "$new_port" "$ovpn_proto"
+  systemd_apply_and_verify openvpn "$new_port"
+  info "OpenVPN 监听端口已更新为 ${new_port}/${ovpn_proto}，并已同步所有 .ovpn 客户端配置."
+}
+
+openvpn_update_proto() {
+  local new_proto=$1
+  proto_installed openvpn || die "OpenVPN 尚未安装."
+  valid_openvpn_proto "$new_proto" || die "无效的 OpenVPN 传输协议: ${new_proto} (仅支持 udp 或 tcp)."
+  read_openvpn_server_meta
+  ovpn_proto=$new_proto
+  write_openvpn_server_meta
+  openvpn_render_server_config
+  openvpn_render_all_client_ovpns
+  firewall_open "$ovpn_port" "$new_proto"
+  systemd_apply_and_verify openvpn "$ovpn_port"
+  info "OpenVPN 传输协议已更新为 ${ovpn_port}/${new_proto}，并已同步所有 .ovpn 客户端配置."
+}
+
+openvpn_list_clients() {
+  proto_installed openvpn || die "OpenVPN 尚未安装."
+  read_openvpn_server_meta
+  echo && echo -e "$(cn "OpenVPN 客户端列表 (:${ovpn_port}/${ovpn_proto}, 子网 ${OVPN_SUBNET_CIDR_V4})：")"
+  echo "————————————————————————————————————————————————————————————————————————————————"
+  printf " %-18s %-22s %s\n" "Client" "Created (UTC)" "ProfilePath"
+  echo "————————————————————————————————————————————————————————————————————————————————"
+  local cname ovpn_path
+  while IFS= read -r cname; do
+    [[ -n $cname ]] || continue
+    read_openvpn_client_meta "$cname"
+    ovpn_path=$(openvpn_client_ovpn_path "$ovpn_client_name")
+    printf " %-18s %-22s %s\n" "$ovpn_client_name" "${ovpn_client_created:-unknown}" "$ovpn_path"
+  done < <(openvpn_list_client_names)
+  echo "————————————————————————————————————————————————————————————————————————————————" && echo
+}
+
+view_openvpn_client() {
+  local target_client=$1
+  read_openvpn_server_meta
+  read_openvpn_client_meta "$target_client"
+
+  local ipv4 ipv6 host_ip ovpn_file
+  ipv4=$(get_ip4); ipv6=$(get_ip6)
+  host_ip=$ipv4; [[ $host_ip == IPv4_Error ]] && host_ip=$ipv6
+  [[ $host_ip == IPv6_Error || -z $host_ip ]] && host_ip="YOUR_SERVER_IP"
+  ovpn_file=$(openvpn_client_ovpn_path "$ovpn_client_name")
+  openvpn_render_client_ovpn "$ovpn_client_name" "$host_ip"
+
+  echo && echo -e "$(cn "OpenVPN 客户端配置 [${ovpn_client_name}] (:${ovpn_port}/${ovpn_proto})：")"
+  echo "————————————————————————————————————————"
+  [[ $ipv4 != IPv4_Error ]] && echo -e " 地址 (IPv4)：$(gn "$ipv4")"
+  [[ $ipv6 != IPv6_Error ]] && echo -e " 地址 (IPv6)：$(gn "$ipv6")"
+  echo -e " 监听端口  ：$(gn "${ovpn_port}/${ovpn_proto}")"
+  echo -e " 隧道子网  ：$(gn "$OVPN_SUBNET_CIDR_V4")"
+  [[ $ovpn_has_ipv6 == "1" ]] && echo -e " IPv6 子网 ：$(gn "$OVPN_SUBNET_CIDR_V6")"
+  echo -e " 客户端名称：$(gn "$ovpn_client_name")"
+  echo -e " 配置文件  ：$(gn "$ovpn_file")"
+  echo "————————————————————————————————————————"
+  echo -e "$(yn "标准单文件 .ovpn 配置 (可直接导入 OpenVPN Connect / GUI / Tunnelblick)：")"
+  cat "$ovpn_file"
+  echo "————————————————————————————————————————"
+  scan_legacy_protocols
+  if (( ${#LEGACY_IDS[@]} > 0 )); then
+    echo -e " $(yn "第三方/旧版协议检测"): 发现 $(yn "${#LEGACY_IDS[@]}") 项 (${LEGACY_IDS[*]})"
+    echo -e "    提示: 可执行 ./ss-rust.sh detect 查看详情，或 ./ss-rust.sh clean-legacy 清理。"
+    echo "————————————————————————————————————————"
+  fi
+  echo
+}
+
+view_openvpn() {
+  proto_installed openvpn || die "OpenVPN 尚未安装."
+  local target_client=${1:-} cname
+  if [[ -n $target_client ]]; then
+    openvpn_client_exists "$target_client" || die "OpenVPN Client '${target_client}' 不存在."
+    view_openvpn_client "$target_client"
+    return 0
+  fi
+  openvpn_list_clients
+  while IFS= read -r cname; do
+    [[ -n $cname ]] || continue
+    view_openvpn_client "$cname"
+  done < <(openvpn_list_client_names)
+}
+
+# ==========================================================
 # 卸载、服务控制、更新与状态查询
 # ==========================================================
 cleanup_shared_ss_binary_if_unused() {
@@ -3044,6 +3855,16 @@ uninstall_proto() {
       [[ $WG_SYSCONFDIR != "/etc/wireguard" ]] && { rmdir "$WG_SYSCONFDIR" 2>/dev/null || true; }
       cleanup_shared_anytls_binary_if_unused
       ;;
+    openvpn)
+      if [[ $SKIP_SYSTEMD != "1" ]]; then
+        systemctl disable --now "$OVPN_UNIT_NAME" >/dev/null 2>&1 || true
+        [[ -x $OVPN_NAT_SCRIPT ]] && "$OVPN_NAT_SCRIPT" down >/dev/null 2>&1 || true
+        rm -f "$OVPN_SYSCTL_FILE"
+        command -v sysctl >/dev/null 2>&1 && sysctl --system >/dev/null 2>&1 || true
+      fi
+      rm -f "$OVPN_UNIT"
+      rm -rf "$OVPN_DIR"
+      ;;
     *)
       die "未知协议: ${proto}"
       ;;
@@ -3057,15 +3878,16 @@ uninstall_proto() {
 
 uninstall_all() {
   local p
-  for p in ss socks snell anytls; do
+  for p in ss socks snell anytls openvpn; do
     if [[ $SKIP_SYSTEMD != "1" ]]; then
       systemctl disable --now "$(unit_name_for "$p")" >/dev/null 2>&1 || true
     fi
     rm -f "$(unit_path_for "$p")"
   done
   if [[ $SKIP_SYSTEMD != "1" ]]; then
+    [[ -x $OVPN_NAT_SCRIPT ]] && "$OVPN_NAT_SCRIPT" down >/dev/null 2>&1 || true
     systemctl disable --now "$WG_KERNEL_UNIT_NAME" "$WG_USERSPACE_UNIT_NAME" >/dev/null 2>&1 || true
-    rm -f "$WG_SYSCTL_FILE"
+    rm -f "$WG_SYSCTL_FILE" "$OVPN_SYSCTL_FILE"
     command -v sysctl >/dev/null 2>&1 && sysctl --system >/dev/null 2>&1 || true
   fi
   rm -f "$WG_USERSPACE_UNIT" "$WG_KERNEL_CFG"
@@ -3089,7 +3911,7 @@ svc_action_proto() {
 
 svc_action_all() {
   local action=$1 p any=0
-  for p in ss socks snell anytls wg; do
+  for p in ss socks snell anytls wg openvpn; do
     if proto_installed "$p"; then
       any=1
       svc_action_proto "$action" "$p"
@@ -3229,6 +4051,19 @@ check_updates() {
         cmp=$(wg_apt_cmp "$cur_v" "$latest_v")
         printf " %-22s %-18s %-20s %b\n" "wg (kernel/apt)" "${cur_v:-未知}" "${latest_v:-未知}" "$(format_update_badge "$cmp" "apt")"
       fi
+    fi
+  fi
+
+  if proto_installed openvpn; then
+    any_proto=1
+    if [[ $SKIP_SYSTEMD == "1" ]]; then
+      cur_v=$(openvpn_apt_installed)
+      printf " %-22s %-18s %-20s %b\n" "openvpn (apt)" "${cur_v:-系统包}" "apt源(已跳过)" "$(format_update_badge unknown offline)"
+    else
+      cur_v=$(openvpn_apt_installed)
+      latest_v=$(openvpn_apt_candidate)
+      cmp=$(wg_apt_cmp "$cur_v" "$latest_v")
+      printf " %-22s %-18s %-20s %b\n" "openvpn (apt)" "${cur_v:-未知}" "${latest_v:-未知}" "$(format_update_badge "$cmp" "apt")"
     fi
   fi
 
@@ -3735,6 +4570,42 @@ update_wg_kernel_component() {
   return 0
 }
 
+update_openvpn_component() {
+  local force=${1:-0} cur cand new_v was_running=0
+  if [[ $SKIP_SYSTEMD == "1" ]]; then
+    note "OpenVPN 使用系统源 openvpn 包，SS_RUST_SKIP_SYSTEMD=1 下跳过 apt 升级。"
+    return 0
+  fi
+  if ! command -v apt-get >/dev/null 2>&1 || [[ $EUID -ne 0 ]]; then
+    note "当前环境不支持自动 apt 升级 openvpn。"
+    return 0
+  fi
+  cur=$(openvpn_apt_installed)
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+  cand=$(openvpn_apt_candidate)
+  if [[ -z $cand || $cand == "(none)" ]]; then
+    note "未能获取 openvpn apt 候选版本，跳过。"
+    return 0
+  fi
+  if [[ $force != "1" && -n $cur && $cur == "$cand" ]]; then
+    info "openvpn 已是系统源最新版本 (${cur})，跳过更新。"
+    return 0
+  fi
+  proto_running openvpn && was_running=1
+  info "升级 openvpn (${cur:-未安装} -> ${cand})..."
+  if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --only-upgrade openvpn >/dev/null 2>&1; then
+    echo -e "${RED}openvpn apt 升级失败.${RESET}" >&2
+    return 1
+  fi
+  if (( was_running == 1 )); then
+    read_openvpn_server_meta
+    systemd_restart_and_verify_soft openvpn "$ovpn_port" || note "openvpn 升级后重启校验异常，请检查 systemctl status ${OVPN_UNIT_NAME}。"
+  fi
+  new_v=$(openvpn_apt_installed)
+  info "openvpn 已更新: ${cur:-未知} -> ${new_v:-$cand}"
+  return 0
+}
+
 do_update_target() {
   local target=${1:-all} force=${2:-0} any_installed=0 had_error=0
   case "$target" in
@@ -3762,6 +4633,10 @@ do_update_target() {
         update_wg_kernel_component "$force"
       fi
       ;;
+    openvpn|ovpn)
+      proto_installed openvpn || die "OpenVPN 尚未安装."
+      update_openvpn_component "$force"
+      ;;
     self)
       update_sh "$force"
       ;;
@@ -3782,6 +4657,10 @@ do_update_target() {
         any_installed=1
         update_wg_kernel_component "$force" || had_error=1
       fi
+      if proto_installed openvpn; then
+        any_installed=1
+        update_openvpn_component "$force" || had_error=1
+      fi
       if (( any_installed == 0 )); then
         note "当前没有已安装的协议组件。"
         return 0
@@ -3793,7 +4672,7 @@ do_update_target() {
       info "所有已安装组件检查与更新完成，配置完整保留。"
       ;;
     *)
-      die "未知更新目标: ${target} (可选: ss|socks|snell|anytls|wg|self|all)"
+      die "未知更新目标: ${target} (可选: ss|socks|snell|anytls|wg|openvpn|self|all)"
       ;;
   esac
 }
@@ -3810,16 +4689,18 @@ view_all() {
     snell) view_snell ;;
     anytls) view_anytls ;;
     wg) view_wg "$peer" ;;
+    openvpn|ovpn) view_openvpn "$peer" ;;
     all)
       if proto_installed ss; then view_ss; any=1; fi
       if proto_installed socks; then view_socks; any=1; fi
       if proto_installed snell; then view_snell; any=1; fi
       if proto_installed anytls; then view_anytls; any=1; fi
       if proto_installed wg; then view_wg "$peer"; any=1; fi
+      if proto_installed openvpn; then view_openvpn "$peer"; any=1; fi
       (( any == 1 )) || note "当前没有已安装的协议."
       ;;
     *)
-      die "未知查看目标: ${target} (可选: ss|socks|snell|anytls|wg|all)"
+      die "未知查看目标: ${target} (可选: ss|socks|snell|anytls|wg|openvpn|all)"
       ;;
   esac
 }
@@ -3828,7 +4709,7 @@ view_status() {
   local p port badge ver listen_ok
   echo && echo -e "$(cn "Multi-Protocol 服务状态与端口监听：")"
   echo "————————————————————————————————————————"
-  for p in ss socks snell anytls wg; do
+  for p in ss socks snell anytls wg openvpn; do
     badge=$(status_badge "$p")
     if proto_installed "$p"; then
       port=$(config_port_for "$p" || true)
@@ -3862,6 +4743,16 @@ view_status() {
             ver=$("$ANYTLS_BIN" version 2>/dev/null | head -n1 || echo "sing-box")
           fi
           echo -e " $(proto_display_name "$p"): [${badge}] | 端口: $(gn "${port:-?}/udp") | 引擎: ${wg_backend} | Peers: ${pcount} | ${ver}"
+          ;;
+        openvpn)
+          read_openvpn_server_meta
+          local ccount; ccount=$(openvpn_client_count)
+          if [[ -x $ovpn_bin ]]; then
+            ver=$("$ovpn_bin" --version 2>/dev/null | head -n1 || echo "openvpn")
+          else
+            ver="openvpn"
+          fi
+          echo -e " $(proto_display_name "$p"): [${badge}] | 端口: $(gn "${port:-?}/${ovpn_proto}") | Clients: ${ccount} | ${ver}"
           ;;
       esac
       if [[ $SKIP_SYSTEMD != "1" && -n $port ]]; then
@@ -4277,13 +5168,125 @@ wg_manage_menu() {
 }
 
 wizard_install_all() {
-  info "开始一键安装全部 5 个隔离协议..."
+  info "开始一键安装全部 6 个隔离协议..."
   wizard_install_ss
   wizard_install_socks
   wizard_install_snell
   wizard_install_anytls
   wizard_install_wg
-  info "全部 5 个协议部署完成！"
+  wizard_install_openvpn
+  info "全部 6 个协议部署完成！"
+}
+
+prompt_openvpn_client_name() {
+  local def=${1:-client1}
+  while true; do
+    echo -e "请输入初始 Client 名称 (1-32 位字母、数字、_ 或 -，不能为 server/ca)"
+    read -r -e -p "(默认：${def})：" input_ovpn_client
+    [[ -z $input_ovpn_client ]] && input_ovpn_client=$def
+    if valid_openvpn_client_name "$input_ovpn_client"; then
+      echo && hr && echo -e " Client 名称：$(gn "$input_ovpn_client")" && hr && echo
+      return 0
+    fi
+    echo -e "${RED}Client 名称格式无效，仅支持 1-32 位字母、数字、下划线或短横线，且不能为 server/ca。${RESET}"
+  done
+}
+
+prompt_openvpn_proto() {
+  local def=${1:-$OVPN_DEFAULT_PROTO} def_num=1
+  [[ $def == "tcp" ]] && def_num=2
+  while true; do
+    echo -e "请选择 OpenVPN 传输协议："
+    echo -e " $(gn "1.") UDP (推荐，延迟低、吞吐高)"
+    echo -e " $(gn "2.") TCP (穿透受限网络，避免 UDP 限速)"
+    read -r -e -p "(默认：${def_num} - ${def})：" p_sel
+    case "${p_sel:-$def_num}" in
+      1|udp|UDP) input_ovpn_proto="udp" ;;
+      2|tcp|TCP) input_ovpn_proto="tcp" ;;
+      *) echo -e "${RED}输入错误，请输入 1 (udp) 或 2 (tcp)。${RESET}"; continue ;;
+    esac
+    echo && hr && echo -e " 传输协议：$(gn "$input_ovpn_proto")" && hr && echo
+    return 0
+  done
+}
+
+wizard_install_openvpn() {
+  check_legacy_conflict_for_proto openvpn 1
+  prompt_port_for openvpn
+  prompt_openvpn_proto "$OVPN_DEFAULT_PROTO"
+  prompt_openvpn_client_name client1
+  install_openvpn_core "$input_port" "$input_ovpn_client" "$input_ovpn_proto"
+  view_openvpn "$input_ovpn_client"
+}
+
+openvpn_manage_menu() {
+  proto_installed openvpn || { echo -e "${RED}OpenVPN 尚未安装。${RESET}"; return 1; }
+  while true; do
+    read_openvpn_server_meta
+    local ccount
+    ccount=$(openvpn_client_count)
+    echo && hr
+    echo -e " OpenVPN 多客户端与参数管理 (:${ovpn_port}/${ovpn_proto}, 客户端数=${ccount})"
+    hr
+    echo -e " $(gn "1.") 新增客户端 Client (签发独立证书并生成 .ovpn)"
+    echo -e " $(gn "2.") 查看客户端列表与 .ovpn 配置"
+    echo -e " $(gn "3.") 吊销并删除客户端 Client (更新 CRL)"
+    echo -e " $(gn "4.") 修改监听端口 (${ovpn_port}/${ovpn_proto})"
+    echo -e " $(gn "5.") 切换传输协议 (当前 ${ovpn_proto})"
+    echo -e " $(gn "0.") 返回"
+    hr
+    read -r -e -p "请输入选项 [0-5]：" och
+    case "${och:-0}" in
+      1)
+        local def_name
+        def_name=$(openvpn_next_auto_client_name)
+        read -r -e -p "请输入新 Client 名称 (默认：${def_name})：" new_client
+        [[ -z $new_client ]] && new_client=$def_name
+        if ! valid_openvpn_client_name "$new_client"; then
+          echo -e "${RED}Client 名称格式无效，仅支持 1-32 位字母、数字、下划线或短横线，且不能为 server/ca。${RESET}"
+        elif openvpn_client_exists "$new_client"; then
+          echo -e "${RED}Client '${new_client}' 已存在。${RESET}"
+        else
+          openvpn_add_client_core "$new_client"
+          view_openvpn_client "$new_client"
+        fi
+        ;;
+      2)
+        openvpn_list_clients
+        read -r -e -p "输入要查看 .ovpn 详情的 Client 名称 (回车查看全部)：" vc
+        if [[ -z $vc ]]; then
+          view_openvpn
+        elif openvpn_client_exists "$vc"; then
+          view_openvpn_client "$vc"
+        else
+          echo -e "${RED}Client '${vc}' 不存在。${RESET}"
+        fi
+        ;;
+      3)
+        openvpn_list_clients
+        read -r -e -p "请输入要吊销删除的 Client 名称 (留空取消)：" dc
+        if [[ -n $dc ]]; then
+          if ! valid_openvpn_client_name "$dc" || ! openvpn_client_exists "$dc"; then
+            echo -e "${RED}Client '${dc}' 不存在或名称无效。${RESET}"
+          elif (( $(openvpn_client_count) <= 1 )); then
+            echo -e "${RED}不能删除最后一个 Client '${dc}'；请先新增其他 Client 或卸载 OpenVPN。${RESET}"
+          else
+            openvpn_del_client_core "$dc"
+          fi
+        fi
+        ;;
+      4)
+        prompt_port_for openvpn
+        openvpn_update_port "$input_port"
+        ;;
+      5)
+        prompt_openvpn_proto "$ovpn_proto"
+        openvpn_update_proto "$input_ovpn_proto"
+        ;;
+      0) return 0 ;;
+      *) echo "输入错误，请输入 0-5。" ;;
+    esac
+  done
 }
 
 select_proto_menu() {
@@ -4295,7 +5298,8 @@ select_proto_menu() {
   echo -e " $(gn "3.") Snell"
   echo -e " $(gn "4.") AnyTLS"
   echo -e " $(gn "5.") WireGuard"
-  [[ $include_all == "1" ]] && echo -e " $(gn "6.") 全部已安装协议"
+  echo -e " $(gn "6.") OpenVPN"
+  [[ $include_all == "1" ]] && echo -e " $(gn "7.") 全部已安装协议"
   hr
   read -r -e -p "(默认：取消)：" sel
   case "${sel:-}" in
@@ -4304,7 +5308,8 @@ select_proto_menu() {
     3) SELECTED_PROTO='snell' ;;
     4) SELECTED_PROTO='anytls' ;;
     5) SELECTED_PROTO='wg' ;;
-    6) [[ $include_all == "1" ]] && SELECTED_PROTO='all' || SELECTED_PROTO='' ;;
+    6) SELECTED_PROTO='openvpn' ;;
+    7) [[ $include_all == "1" ]] && SELECTED_PROTO='all' || SELECTED_PROTO='' ;;
     *) SELECTED_PROTO='' ;;
   esac
 }
@@ -4407,6 +5412,23 @@ config_menu() {
         *) echo "已取消..." ;;
       esac
       ;;
+    openvpn)
+      read_openvpn_server_meta
+      echo && hr
+      echo -e " $(gn "1.") 修改 监听端口 (${ovpn_port}/${ovpn_proto})"
+      echo -e " $(gn "2.") 切换 传输协议 (${ovpn_proto})"
+      echo -e " $(gn "3.") 多客户端 Client 管理 (新增 / 查看 / 吊销)"
+      echo -e " $(gn "4.") 重新部署 OpenVPN"
+      hr
+      read -r -e -p "(默认：取消)：" ch
+      case "${ch:-}" in
+        1) prompt_port_for openvpn; openvpn_update_port "$input_port" ;;
+        2) prompt_openvpn_proto "$ovpn_proto"; openvpn_update_proto "$input_ovpn_proto" ;;
+        3) openvpn_manage_menu ;;
+        4) wizard_install_openvpn ;;
+        *) echo "已取消..." ;;
+      esac
+      ;;
   esac
 }
 
@@ -4500,6 +5522,12 @@ banner_detail() {
       cnt=$(wg_peer_count)
       printf ' (%s :%s/udp peers:%s)' "${b:-?}" "${port:-?}" "${cnt:-0}"
       ;;
+    openvpn)
+      local oproto cnt
+      oproto=$(meta_get "$OVPN_SERVER_META" OVPN_PROTO)
+      cnt=$(openvpn_client_count)
+      printf ' (:%s/%s clients:%s)' "${port:-?}" "${oproto:-udp}" "${cnt:-0}"
+      ;;
   esac
 }
 
@@ -4514,7 +5542,7 @@ legacy_path() {
 
 legacy_is_managed_unit() {
   case "$1" in
-    "$SS_UNIT_NAME"|"$SOCKS_UNIT_NAME"|"$SNELL_UNIT_NAME"|"$ANYTLS_UNIT_NAME"|"$WG_USERSPACE_UNIT_NAME"|"$WG_KERNEL_UNIT_NAME")
+    "$SS_UNIT_NAME"|"$SOCKS_UNIT_NAME"|"$SNELL_UNIT_NAME"|"$ANYTLS_UNIT_NAME"|"$WG_USERSPACE_UNIT_NAME"|"$WG_KERNEL_UNIT_NAME"|"$OVPN_UNIT_NAME")
       return 0 ;;
     *)
       return 1 ;;
@@ -4604,6 +5632,8 @@ legacy_unit_name_allowed_for_component() {
       [[ $u == "wg-quick@${wg_if}.service" ]] && return 0 ;;
     awg-3p)
       case "$u" in awg-quick@*.service) return 0 ;; esac ;;
+    openvpn-3p)
+      case "$u" in openvpn.service|openvpn@*.service|openvpn-server@*.service) return 0 ;; esac ;;
     xray)
       case "$u" in xray.service|xray@*.service) return 0 ;; esac ;;
     v2ray)
@@ -4643,7 +5673,8 @@ legacy_unit_name_allowed() {
     snell.service|snell-server.service|snell@*.service|snell-v*.service| \
     anytls.service|anytls-server.service|anytls-rs.service| \
     sing-box.service|sing-box@*.service|singbox.service| \
-    awg-quick@*.service|xray.service|xray@*.service|v2ray.service|v2ray@*.service| \
+    awg-quick@*.service|openvpn.service|openvpn@*.service|openvpn-server@*.service| \
+    xray.service|xray@*.service|v2ray.service|v2ray@*.service| \
     hysteria-server.service|hysteria-server@*.service|hysteria.service|hy2.service| \
     tuic.service|tuic-server.service|trojan.service|trojan-go.service|trojan-gfw.service| \
     x-ui.service|3x-ui.service|mihomo.service|clash.service|clash-meta.service)
@@ -4732,6 +5763,8 @@ legacy_rel_owned_by_component() {
       [[ $rel == "/etc/wireguard/${wg_if}.conf" ]] ;;
     awg-3p)
       [[ $rel == "/usr/local/bin/amneziawg-go" || $rel == "/usr/bin/awg" ]] ;;
+    openvpn-3p)
+      case "$rel" in /etc/openvpn/*.conf|/etc/openvpn/server/*.conf) return 0 ;; esac; return 1 ;;
     xray)
       [[ $rel == "/usr/local/bin/xray" || $rel == "/usr/bin/xray" ]] ;;
     v2ray)
@@ -4809,6 +5842,9 @@ legacy_path_allowed_for_deletion() {
         if [[ $wg_base != */* && -n $wg_if && $wg_if != "$WG_IFACE" && $wg_if =~ ^[A-Za-z0-9_.-]+$ ]]; then
           allowed=1
         fi
+        ;;
+      /etc/openvpn/*.conf|/etc/openvpn/server/*.conf)
+        allowed=1
         ;;
       /etc/ss-rust/config.json)
         if [[ $allow_legacy_ss_cfg == "1" ]] && ! proto_installed ss; then
@@ -5053,6 +6089,13 @@ legacy_extract_ports_from_config() {
         if (match(line, /(^|[[:space:]])(ListenPort|server_port|port)[[:space:]]*[:=][[:space:]]*[0-9]+/)) {
           seg = substr(line, RSTART, RLENGTH)
           sub(/^.*[:=][[:space:]]*/, "", seg)
+          if (seg ~ /^[0-9]+$/) print seg
+        }
+        # OpenVPN: port 1194
+        if (match(line, /^[[:space:]]*port[[:space:]]+[0-9]+([[:space:]]|$)/)) {
+          seg = substr(line, RSTART, RLENGTH)
+          sub(/^[[:space:]]*port[[:space:]]+/, "", seg)
+          sub(/[[:space:]].*$/, "", seg)
           if (seg ~ /^[0-9]+$/) print seg
         }
       }
@@ -5497,7 +6540,14 @@ scan_legacy_protocols() {
     "/usr/local/bin/amneziawg-go /usr/bin/awg" \
     "/etc/amnezia/amneziawg"
 
-  # 6. 常见主流代理 / 面板
+  # 6. OpenVPN (第三方 / 系统默认服务，不卸载 openvpn 系统包以免影响本脚本)
+  legacy_scan_entry "openvpn-3p" "openvpn" "OpenVPN (系统/第三方)" \
+    "openvpn.service openvpn@*.service openvpn-server@*.service" \
+    "" \
+    "" \
+    "/etc/openvpn/server.conf /etc/openvpn/server/server.conf"
+
+  # 7. 常见主流代理 / 面板
   legacy_scan_entry "xray" "other" "Xray" \
     "xray.service xray@*.service" \
     "" \
@@ -5552,7 +6602,7 @@ legacy_summary_badge() {
     preview+="${preview:+, }${LEGACY_IDS[$i]}"
   done
   (( cnt > 3 )) && preview+=", ..."
-  printf '%s (%s，选 16 清理)' "$(yn "发现 ${cnt} 项")" "$preview"
+  printf '%s (%s，选 18 清理)' "$(yn "发现 ${cnt} 项")" "$preview"
 }
 
 print_legacy_inventory() {
@@ -5870,6 +6920,7 @@ start_menu() {
  Snell                : [$(status_badge snell)]$(banner_detail snell)
  AnyTLS               : [$(status_badge anytls)]$(banner_detail anytls)
  WireGuard (双引擎)   : [$(status_badge wg)]$(banner_detail wg)
+ OpenVPN (内置PKI)    : [$(status_badge openvpn)]$(banner_detail openvpn)
  第三方/旧版协议      : [$(legacy_summary_badge)]
 ========================================
  $(gn " 0.") 更新脚本
@@ -5879,22 +6930,24 @@ start_menu() {
  $(gn " 3.") 安装 Snell (默认 v6，可选 v5)
  $(gn " 4.") 安装 AnyTLS (sing-box 内核)
  $(gn " 5.") 安装 WireGuard (自动内核优先 + 静态回退)
- $(gn " 6.") 一键安装全部 5 协议
+ $(gn " 6.") 安装 OpenVPN (内置 PKI + 多客户端 .ovpn)
+ $(gn " 7.") 一键安装全部 6 协议
 ==================管理==================
- $(gn " 7.") 检查更新与升级组件内核
- $(gn " 8.") 卸载协议 (单个或全部)
- $(gn " 9.") 启动服务 (单个或全部)
- $(gn "10.") 停止服务 (单个或全部)
- $(gn "11.") 重启服务 (单个或全部)
- $(gn "12.") 修改配置 (按协议)
- $(gn "13.") 查看配置与客户端分享链接
- $(gn "14.") 查看运行状态与监听端口
- $(gn "15.") WireGuard 多设备 Peer 管理
- $(gn "16.") 检测与卸载其他版本/第三方协议
+ $(gn " 8.") 检查更新与升级组件内核
+ $(gn " 9.") 卸载协议 (单个或全部)
+ $(gn "10.") 启动服务 (单个或全部)
+ $(gn "11.") 停止服务 (单个或全部)
+ $(gn "12.") 重启服务 (单个或全部)
+ $(gn "13.") 修改配置 (按协议)
+ $(gn "14.") 查看配置与客户端分享链接
+ $(gn "15.") 查看运行状态与监听端口
+ $(gn "16.") WireGuard 多设备 Peer 管理
+ $(gn "17.") OpenVPN 多客户端管理
+ $(gn "18.") 检测与卸载其他版本/第三方协议
 ========================================
  $(gn "00.") 退出脚本
 ========================================" && echo
-    read -r -e -p " 请输入数字 [0-16] (退出输入 00)：" num
+    read -r -e -p " 请输入数字 [0-18] (退出输入 00)：" num
     case "$num" in
       0) update_sh ;;
       1) wizard_install_ss ;;
@@ -5902,19 +6955,21 @@ start_menu() {
       3) wizard_install_snell ;;
       4) wizard_install_anytls ;;
       5) wizard_install_wg ;;
-      6) wizard_install_all ;;
-      7) menu_update ;;
-      8) menu_uninstall ;;
-      9) menu_svc start ;;
-      10) menu_svc stop ;;
-      11) menu_svc restart ;;
-      12) config_menu ;;
-      13) menu_view ;;
-      14) view_status ;;
-      15) wg_manage_menu ;;
-      16) menu_detect_legacy ;;
+      6) wizard_install_openvpn ;;
+      7) wizard_install_all ;;
+      8) menu_update ;;
+      9) menu_uninstall ;;
+      10) menu_svc start ;;
+      11) menu_svc stop ;;
+      12) menu_svc restart ;;
+      13) config_menu ;;
+      14) menu_view ;;
+      15) view_status ;;
+      16) wg_manage_menu ;;
+      17) openvpn_manage_menu ;;
+      18) menu_detect_legacy ;;
       00) exit 0 ;;
-      *) echo "请输入正确数字 [0-16] (退出输入 00)" ;;
+      *) echo "请输入正确数字 [0-18] (退出输入 00)" ;;
     esac
     echo && echo -n " 按回车键返回主菜单..." && read -r
     clear 2>/dev/null || true
@@ -5926,7 +6981,7 @@ start_menu() {
 # ==========================================================
 show_help() {
   cat <<EOF
-ss-rust.sh v${SH_VER} - 多协议代理一键管理脚本 (SS/SS2022, SOCKS5, Snell, AnyTLS, WireGuard)
+ss-rust.sh v${SH_VER} - 多协议代理一键管理脚本 (SS/SS2022, SOCKS5, Snell, AnyTLS, WireGuard, OpenVPN)
 
 用法:
   ./ss-rust.sh                              交互式主菜单
@@ -5940,16 +6995,21 @@ ss-rust.sh v${SH_VER} - 多协议代理一键管理脚本 (SS/SS2022, SOCKS5, Sn
   ./ss-rust.sh wg-add [peer_name]           新增 WireGuard Peer (省略名称自动编号 peer2/peer3...) 并打印配置
   ./ss-rust.sh wg-del <peer_name>           删除并吊销指定 WireGuard Peer (至少保留 1 个)
   ./ss-rust.sh wg-list                      列出所有 WireGuard Peers 及内网 IP / .conf 路径
-  ./ss-rust.sh view [ss|socks|snell|anytls|wg|all] [peer_name]
+  ./ss-rust.sh openvpn [port] [client_name] [udp|tcp]
+                                            非交互安装 OpenVPN (别名 ovpn；默认 1194/udp, client1)
+  ./ss-rust.sh ovpn-add [client_name]       新增 OpenVPN 客户端 (省略名称自动编号 client2/client3...) 并输出 .ovpn
+  ./ss-rust.sh ovpn-del <client_name>       吊销证书(更新 CRL)并删除指定 OpenVPN 客户端 (至少保留 1 个)
+  ./ss-rust.sh ovpn-list                    列出所有 OpenVPN 客户端及 .ovpn 路径
+  ./ss-rust.sh view [ss|socks|snell|anytls|wg|openvpn|all] [name]
                                             查看已安装配置与分享链接 (默认 all)
   ./ss-rust.sh status                       查看所有协议运行状态与监听端口
   ./ss-rust.sh detect                       扫描 VPS 上其他版本或第三方代理协议
   ./ss-rust.sh clean-legacy [id|all] [--yes]
                                             安全卸载检测到的第三方/旧版协议 (非交互须加 --yes)
   ./ss-rust.sh check-update                 检查脚本与已安装协议的上游最新版本
-  ./ss-rust.sh update [ss|socks|snell|anytls|wg|self|all] [--force]
+  ./ss-rust.sh update [ss|socks|snell|anytls|wg|openvpn|self|all] [--force]
                                             安全更新组件或脚本自身 (失败自动回滚；默认 all)
-  ./ss-rust.sh uninstall [ss|socks|snell|anytls|wg|all]
+  ./ss-rust.sh uninstall [ss|socks|snell|anytls|wg|openvpn|all]
                                             卸载指定或全部协议 (默认 all)
   ./ss-rust.sh -h | --help | help           显示此帮助
 
@@ -5957,11 +7017,12 @@ Shadowsocks 支持加密 (6 种):
   aes-128-gcm, aes-256-gcm (默认), chacha20-ietf-poly1305,
   2022-blake3-aes-128-gcm, 2022-blake3-aes-256-gcm, 2022-blake3-chacha20-poly1305
 
-沙箱与 WireGuard 环境变量:
+沙箱与协议环境变量:
   SS_RUST_CFGDIR, SS_RUST_BINDIR, SS_RUST_UNITDIR,
   SS_RUST_SKIP_SYSTEMD=1, SS_RUST_SKIP_FIREWALL=1,
   SS_RUST_PUBLIC_IPV4, SS_RUST_PUBLIC_IPV6,
   SS_RUST_WG_BACKEND (auto|kernel|userspace), SS_RUST_WG_SYSCONFDIR,
+  SS_RUST_OVPN_BIN,
   SS_RUST_OFFLINE_FALLBACK=1, SS_RUST_UPSTREAM_TIMEOUT, SS_RUST_LEGACY_ROOT
 EOF
 }
@@ -6040,6 +7101,28 @@ if [[ $# -gt 0 ]]; then
     wg-list)
       wg_list_peers
       ;;
+    openvpn|ovpn)
+      check_legacy_conflict_for_proto openvpn 0
+      ovpn_cli_port=$(choose_cli_port openvpn "${1:-}")
+      ovpn_cli_client=${2:-}
+      ovpn_cli_proto=${3:-$OVPN_DEFAULT_PROTO}
+      install_openvpn_core "$ovpn_cli_port" "$ovpn_cli_client" "$ovpn_cli_proto"
+      if [[ -n $ovpn_cli_client ]] && openvpn_client_exists "$ovpn_cli_client"; then
+        view_openvpn "$ovpn_cli_client"
+      else
+        view_openvpn
+      fi
+      ;;
+    ovpn-add)
+      openvpn_add_client_core "${1:-}"
+      view_openvpn_client "$OVPN_LAST_ADDED_CLIENT"
+      ;;
+    ovpn-del)
+      openvpn_del_client_core "${1:-}"
+      ;;
+    ovpn-list)
+      openvpn_list_clients
+      ;;
     view)
       view_all "${1:-all}" "${2:-}"
       ;;
@@ -6063,21 +7146,22 @@ if [[ $# -gt 0 ]]; then
       for arg in "$@"; do
         case "$arg" in
           --force|-f) upd_force=1 ;;
-          ss|socks|snell|anytls|wg|self|all)
+          ss|socks|snell|anytls|wg|openvpn|ovpn|self|all)
             (( upd_target_set == 0 )) || die "只能指定一个更新目标 (当前已指定: ${upd_target})."
             upd_target=$arg
             upd_target_set=1
             ;;
-          *) die "未知更新参数: ${arg} (用法: ./ss-rust.sh update [ss|socks|snell|anytls|wg|self|all] [--force])" ;;
+          *) die "未知更新参数: ${arg} (用法: ./ss-rust.sh update [ss|socks|snell|anytls|wg|openvpn|self|all] [--force])" ;;
         esac
       done
       do_update_target "$upd_target" "$upd_force"
       ;;
     uninstall)
       case "${1:-all}" in
-        ss|socks|snell|anytls|wg) uninstall_proto "$1" ;;
+        ss|socks|snell|anytls|wg|openvpn) uninstall_proto "$1" ;;
+        ovpn) uninstall_proto openvpn ;;
         all) uninstall_all ;;
-        *) die "未知卸载目标: ${1} (可选: ss|socks|snell|anytls|wg|all)" ;;
+        *) die "未知卸载目标: ${1} (可选: ss|socks|snell|anytls|wg|openvpn|all)" ;;
       esac
       ;;
     *)
