@@ -24,6 +24,8 @@ LEGACY_ROOT="${LEGACY_ROOT%/}"
 # ---------- 上游保底版本（在线查询失败时回退；由 GitHub Actions 巡检同步） ----------
 SS_FALLBACK_VER="v1.25.0"
 SINGBOX_FALLBACK_VER="v1.14.9"
+SINGBOX_FALLBACK_SHA256_AMD64="24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33"
+SINGBOX_FALLBACK_SHA256_ARM64="4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505"
 SNELL_V6_FALLBACK_VER="v6.0.0"
 SNELL_V5_FALLBACK_VER="v5.0.1"
 SNELL_KB_URL="https://kb.nssurge.com/surge-knowledge-base/release-notes/snell"
@@ -31,15 +33,21 @@ SNELL_KB_ZH_URL="https://kb.nssurge.com/surge-knowledge-base/zh/release-notes/sn
 
 # ---------- 运行期上游解析缓存 ----------
 CACHED_SS_LATEST=""
+CACHED_SS_SOURCE=""
 CACHED_SINGBOX_TAG=""
 CACHED_SINGBOX_DIGEST=""
 CACHED_SINGBOX_ARCH=""
+CACHED_SINGBOX_SOURCE=""
+CACHED_SINGBOX_DIGEST_STATUS=""
 CACHED_SNELL_KB_FETCHED="0"
 CACHED_SNELL_KB_HTML=""
 CACHED_SNELL_V6_LATEST=""
+CACHED_SNELL_V6_SOURCE=""
 CACHED_SNELL_V5_LATEST=""
+CACHED_SNELL_V5_SOURCE=""
 CACHED_SNELL_NEW_MAJOR=""
 CACHED_SCRIPT_LATEST=""
+CACHED_SCRIPT_SOURCE=""
 SNELL_LAST_DOWNLOADED_VER=""
 
 # ---------- 第三方/旧版协议扫描结果 ----------
@@ -51,6 +59,7 @@ LEGACY_UNITS=()
 LEGACY_PKGS=()
 LEGACY_BINS=()
 LEGACY_CFGS=()
+LEGACY_NOTES=()
 LEGACY_PORTS=()
 LEGACY_STATES=()
 
@@ -170,14 +179,14 @@ meta_get() {
 
 normalize_ver() {
   local raw=${1:-} ver=""
-  ver=$(printf '%s' "$raw" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 || true)
+  ver=$(printf '%s' "$raw" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?' | head -n1 || true)
   if [[ -n $ver ]]; then
     printf 'v%s' "$ver"
   fi
 }
 
 ver_cmp() {
-  local a=${1#v} b=${2#v} first
+  local a=${1#v} b=${2#v} core_a core_b pre_a="" pre_b="" first
   if [[ -z $a || -z $b ]]; then
     printf 'unknown'
     return 0
@@ -186,11 +195,36 @@ ver_cmp() {
     printf 'eq'
     return 0
   fi
-  first=$(printf '%s\n%s\n' "$a" "$b" | sort -V | head -n1)
-  if [[ $first == "$a" ]]; then
-    printf 'lt'
-  else
+  core_a=${a%%-*}
+  core_b=${b%%-*}
+  [[ $a == *-* ]] && pre_a=${a#*-}
+  [[ $b == *-* ]] && pre_b=${b#*-}
+
+  if [[ $core_a != "$core_b" ]]; then
+    first=$(printf '%s\n%s\n' "$core_a" "$core_b" | sort -V | head -n1)
+    if [[ $first == "$core_a" ]]; then
+      printf 'lt'
+    else
+      printf 'gt'
+    fi
+    return 0
+  fi
+
+  if [[ -z $pre_a && -z $pre_b ]]; then
+    printf 'eq'
+  elif [[ -z $pre_a ]]; then
     printf 'gt'
+  elif [[ -z $pre_b ]]; then
+    printf 'lt'
+  elif [[ $pre_a == "$pre_b" ]]; then
+    printf 'eq'
+  else
+    first=$(printf '%s\n%s\n' "$pre_a" "$pre_b" | sort -V | head -n1)
+    if [[ $first == "$pre_a" ]]; then
+      printf 'lt'
+    else
+      printf 'gt'
+    fi
   fi
 }
 
@@ -683,9 +717,16 @@ unit_path_for() {
   printf '%s/%s' "$UNITDIR" "$(unit_name_for "$1")"
 }
 
+ss_unit_is_managed() {
+  [[ -f $SS_UNIT ]] || return 1
+  local exec_line
+  exec_line=$(sed -nE 's/^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*-?//p' "$SS_UNIT" | head -n1 || true)
+  [[ $exec_line == *"/ssserver "* || $exec_line == *"/ssservice "* || $exec_line == "ssserver "* || $exec_line == "ssservice "* ]]
+}
+
 proto_installed() {
   case "$1" in
-    ss) [[ -x $SS_BIN_SVC && -x $SS_BIN_SERVER && -f $SS_CFG ]] ;;
+    ss) [[ -x $SS_BIN_SVC && -x $SS_BIN_SERVER && -f $SS_CFG && -f $SS_UNIT ]] && ss_unit_is_managed ;;
     socks) [[ -x $SS_BIN_SVC && -x $SS_BIN_LOCAL && -f $SOCKS_CFG && -f $SOCKS_AUTH ]] ;;
     snell) [[ -x $SNELL_BIN && -f $SNELL_CFG ]] ;;
     anytls) [[ -x $ANYTLS_BIN && -f $ANYTLS_CFG ]] ;;
@@ -772,32 +813,88 @@ enable_systfo() {
   command -v sysctl >/dev/null 2>&1 && sysctl -q -w net.ipv4.tcp_fastopen=3 >/dev/null 2>&1 || true
 }
 
-systemd_apply_and_verify_soft() {
-  local proto=$1 port=$2 unit i listen_ok
+service_owns_listening_port() {
+  local proto=$1 port=$2 unit main_pid="" ss_out="" line lp proto_col
+  valid_port "$port" || return 1
+  unit=$(unit_name_for "$proto")
+  if [[ $proto == "wg" ]]; then
+    if [[ $(wg_installed_backend) == "kernel" ]]; then
+      wg_port_listening "$port"
+      return $?
+    fi
+    main_pid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)
+    [[ $main_pid =~ ^[1-9][0-9]*$ ]] || return 1
+    if command -v ss >/dev/null 2>&1; then
+      ss_out=$(ss -H -ulnp 2>/dev/null || true)
+      if printf '%s\n' "$ss_out" | grep -q 'users:('; then
+        while IFS= read -r line; do
+          [[ $line == *"pid=${main_pid},"* ]] || continue
+          lp=$(printf '%s\n' "$line" | awk '{print $4}')
+          lp=${lp##*:}
+          lp=${lp%%\%*}
+          [[ $lp == "$port" ]] && return 0
+        done <<< "$ss_out"
+        return 1
+      fi
+    fi
+    wg_port_listening "$port"
+    return $?
+  fi
+
+  main_pid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)
+  [[ $main_pid =~ ^[1-9][0-9]*$ ]] || return 1
+  if command -v ss >/dev/null 2>&1; then
+    ss_out=$(ss -H -tulnp 2>/dev/null || true)
+    if printf '%s\n' "$ss_out" | grep -q 'users:('; then
+      while IFS= read -r line; do
+        [[ $line == *"pid=${main_pid},"* ]] || continue
+        proto_col=$(printf '%s\n' "$line" | awk '{print $1}')
+        [[ $proto == "anytls" && $proto_col != tcp* ]] && continue
+        lp=$(printf '%s\n' "$line" | awk '{print $5}')
+        lp=${lp##*:}
+        lp=${lp%%\%*}
+        [[ $lp == "$port" ]] && return 0
+      done <<< "$ss_out"
+      return 1
+    fi
+  fi
+  port_in_use_by_system "$port"
+}
+
+_systemd_restart_and_verify_core() {
+  local proto=$1 port=$2 do_enable=$3 unit i
   if [[ $SKIP_SYSTEMD == "1" ]]; then
     return 0
   fi
+  valid_port "$port" || return 1
   unit=$(unit_name_for "$proto")
-  systemctl daemon-reload
-  systemctl enable "$unit" >/dev/null 2>&1 || true
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  if [[ $do_enable == "1" ]]; then
+    systemctl enable "$unit" >/dev/null 2>&1 || true
+  fi
   if ! systemctl restart "$unit"; then
     journalctl -u "$unit" -n 25 --no-pager >&2 || true
     return 1
   fi
   for ((i = 0; i < 10; i++)); do
-    listen_ok=0
-    if [[ $proto == "wg" ]]; then
-      wg_port_listening "$port" && listen_ok=1
-    else
-      port_in_use_by_system "$port" && listen_ok=1
-    fi
-    if proto_running "$proto" && (( listen_ok == 1 )); then
-      return 0
+    if proto_running "$proto" && service_owns_listening_port "$proto" "$port"; then
+      sleep 0.5
+      if proto_running "$proto" && service_owns_listening_port "$proto" "$port"; then
+        return 0
+      fi
     fi
     sleep 0.5
   done
   journalctl -u "$unit" -n 25 --no-pager >&2 || true
   return 1
+}
+
+systemd_restart_and_verify_soft() {
+  _systemd_restart_and_verify_core "$1" "$2" 0
+}
+
+systemd_apply_and_verify_soft() {
+  _systemd_restart_and_verify_core "$1" "$2" 1
 }
 
 systemd_apply_and_verify() {
@@ -848,10 +945,21 @@ except Exception:
       }
     ' 2>/dev/null || true)
   fi
-  digest=${digest#sha256:}
-  if [[ $digest =~ ^[0-9a-fA-F]{64}$ ]]; then
-    printf '%s' "$digest"
+  [[ -n $digest ]] || return 0
+  local stripped=${digest#sha256:}
+  if [[ $stripped =~ ^[0-9a-fA-F]{64}$ ]]; then
+    printf '%s' "$stripped"
+  else
+    printf 'MALFORMED:%s' "$digest"
   fi
+}
+
+singbox_pinned_sha256_for_arch() {
+  case "${1:-$(arch_singbox)}" in
+    amd64) printf '%s' "$SINGBOX_FALLBACK_SHA256_AMD64" ;;
+    arm64) printf '%s' "$SINGBOX_FALLBACK_SHA256_ARM64" ;;
+    *) printf '' ;;
+  esac
 }
 
 github_latest_tag_via_redirect() {
@@ -866,20 +974,28 @@ resolve_ss_latest() {
   [[ -n $CACHED_SS_LATEST ]] && return 0
   if [[ $OFFLINE_FALLBACK == "1" ]]; then
     CACHED_SS_LATEST=$SS_FALLBACK_VER
+    CACHED_SS_SOURCE="offline"
     return 0
   fi
   local json tag=""
   if json=$(curl -fsS --max-time "$UPSTREAM_TIMEOUT" "https://api.github.com/repos/shadowsocks/shadowsocks-rust/releases/latest" 2>/dev/null); then
     tag=$(printf '%s\n' "$json" | extract_github_tag)
-  fi
-  if [[ -z $tag ]]; then
-    tag=$(github_latest_tag_via_redirect "shadowsocks/shadowsocks-rust" || true)
+    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || tag=""
   fi
   if [[ -n $tag ]]; then
     CACHED_SS_LATEST=$tag
-  else
-    CACHED_SS_LATEST=$SS_FALLBACK_VER
+    CACHED_SS_SOURCE="github-api"
+    return 0
   fi
+  tag=$(github_latest_tag_via_redirect "shadowsocks/shadowsocks-rust" || true)
+  [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || tag=""
+  if [[ -n $tag ]]; then
+    CACHED_SS_LATEST=$tag
+    CACHED_SS_SOURCE="github-redirect"
+    return 0
+  fi
+  CACHED_SS_LATEST=$SS_FALLBACK_VER
+  CACHED_SS_SOURCE="fallback"
 }
 
 latest_ss_version() {
@@ -895,13 +1011,17 @@ resolve_singbox_latest() {
   CACHED_SINGBOX_ARCH=$go_arch
   if [[ $OFFLINE_FALLBACK == "1" ]]; then
     CACHED_SINGBOX_TAG=$SINGBOX_FALLBACK_VER
-    CACHED_SINGBOX_DIGEST=""
+    CACHED_SINGBOX_DIGEST=$(singbox_pinned_sha256_for_arch "$go_arch")
+    CACHED_SINGBOX_SOURCE="offline"
+    CACHED_SINGBOX_DIGEST_STATUS=$([[ -n $CACHED_SINGBOX_DIGEST ]] && printf 'pinned' || printf 'missing')
     return 0
   fi
-  local json tag="" digest="" ver_no_v expected_name
+  local json tag="" digest="" ver_no_v expected_name src=""
   if json=$(curl -fsS --max-time "$UPSTREAM_TIMEOUT" "https://api.github.com/repos/SagerNet/sing-box/releases/latest" 2>/dev/null); then
     tag=$(printf '%s\n' "$json" | extract_github_tag)
+    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || tag=""
     if [[ -n $tag ]]; then
+      src="github-api"
       ver_no_v=${tag#v}
       expected_name="sing-box-${ver_no_v}-linux-${go_arch}.tar.gz"
       digest=$(printf '%s\n' "$json" | extract_github_asset_digest "$expected_name" || true)
@@ -909,14 +1029,33 @@ resolve_singbox_latest() {
   fi
   if [[ -z $tag ]]; then
     tag=$(github_latest_tag_via_redirect "SagerNet/sing-box" || true)
+    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || tag=""
+    if [[ -n $tag ]]; then
+      src="github-redirect"
+    fi
     digest=""
   fi
   if [[ -n $tag ]]; then
     CACHED_SINGBOX_TAG=$tag
-    CACHED_SINGBOX_DIGEST=$digest
+    CACHED_SINGBOX_SOURCE=$src
+    if [[ $digest == MALFORMED:* ]]; then
+      CACHED_SINGBOX_DIGEST=""
+      CACHED_SINGBOX_DIGEST_STATUS="malformed"
+    elif [[ $digest =~ ^[0-9a-fA-F]{64}$ ]]; then
+      CACHED_SINGBOX_DIGEST=$digest
+      CACHED_SINGBOX_DIGEST_STATUS="verified"
+    elif [[ $tag == "$SINGBOX_FALLBACK_VER" ]]; then
+      CACHED_SINGBOX_DIGEST=$(singbox_pinned_sha256_for_arch "$go_arch")
+      CACHED_SINGBOX_DIGEST_STATUS=$([[ -n $CACHED_SINGBOX_DIGEST ]] && printf 'pinned' || printf 'missing')
+    else
+      CACHED_SINGBOX_DIGEST=""
+      CACHED_SINGBOX_DIGEST_STATUS="missing"
+    fi
   else
     CACHED_SINGBOX_TAG=$SINGBOX_FALLBACK_VER
-    CACHED_SINGBOX_DIGEST=""
+    CACHED_SINGBOX_SOURCE="fallback"
+    CACHED_SINGBOX_DIGEST=$(singbox_pinned_sha256_for_arch "$go_arch")
+    CACHED_SINGBOX_DIGEST_STATUS=$([[ -n $CACHED_SINGBOX_DIGEST ]] && printf 'pinned' || printf 'missing')
   fi
 }
 
@@ -969,8 +1108,10 @@ resolve_snell_latest() {
   if [[ $OFFLINE_FALLBACK == "1" ]]; then
     if [[ $major == "6" ]]; then
       CACHED_SNELL_V6_LATEST=$fallback
+      CACHED_SNELL_V6_SOURCE="offline"
     else
       CACHED_SNELL_V5_LATEST=$fallback
+      CACHED_SNELL_V5_SOURCE="offline"
     fi
     return 0
   fi
@@ -978,38 +1119,43 @@ resolve_snell_latest() {
   arch=$(arch_snell)
   resolve_snell_kb
 
-  local url_cands="" text_cands="" all_cands="" cand resolved="" seen=" "
+  local url_cands="" text_cands="" all_cands="" cand resolved="" src="fallback"
   if [[ -n $CACHED_SNELL_KB_HTML ]]; then
     url_cands=$(printf '%s' "$CACHED_SNELL_KB_HTML" \
       | grep -oE "https://dl\.nssurge\.com/snell/snell-server-v${major}\.[0-9]+\.[0-9]+-linux-" 2>/dev/null \
-      | grep -oE "v${major}\.[0-9]+\.[0-9]+" 2>/dev/null \
-      | sort -Vu -r || true)
+      | grep -oE "v${major}\.[0-9]+\.[0-9]+" 2>/dev/null || true)
     text_cands=$(printf '%s' "$CACHED_SNELL_KB_HTML" \
-      | grep -oE "v${major}\.[0-9]+\.[0-9]+" 2>/dev/null \
-      | sort -Vu -r | head -n 5 || true)
+      | grep -oE "\bv${major}\.[0-9]+\.[0-9]+\b" 2>/dev/null || true)
   fi
 
-  for cand in $url_cands $text_cands "$fallback"; do
-    [[ -n $cand ]] || continue
-    [[ $seen == *" ${cand} "* ]] && continue
-    seen+="${cand} "
-    all_cands+="${cand}"$'\n'
-  done
+  all_cands=$(printf '%s\n%s\n%s\n' "$url_cands" "$text_cands" "$fallback" \
+    | grep -E "^v${major}\.[0-9]+\.[0-9]+$" 2>/dev/null \
+    | sort -Vu -r | head -n 8 || true)
 
   while IFS= read -r cand; do
     [[ -n $cand ]] || continue
     if curl -fsSI --max-time 8 "https://dl.nssurge.com/snell/snell-server-${cand}-linux-${arch}.zip" >/dev/null 2>&1; then
       resolved=$cand
+      if [[ -n $CACHED_SNELL_KB_HTML ]]; then
+        src="surge-kb"
+      else
+        src="fallback-head"
+      fi
       break
     fi
   done <<< "$all_cands"
 
-  [[ -n $resolved ]] || resolved=$fallback
+  if [[ -z $resolved ]]; then
+    resolved=$fallback
+    src="fallback"
+  fi
 
   if [[ $major == "6" ]]; then
     CACHED_SNELL_V6_LATEST=$resolved
+    CACHED_SNELL_V6_SOURCE=$src
   else
     CACHED_SNELL_V5_LATEST=$resolved
+    CACHED_SNELL_V5_SOURCE=$src
   fi
 
   if [[ -z $CACHED_SNELL_NEW_MAJOR && -n $CACHED_SNELL_KB_HTML ]]; then
@@ -1039,6 +1185,7 @@ latest_snell_version() {
 resolve_script_latest() {
   [[ -n $CACHED_SCRIPT_LATEST ]] && return 0
   if [[ $OFFLINE_FALLBACK == "1" ]]; then
+    CACHED_SCRIPT_SOURCE="offline"
     return 0
   fi
   local remote_ver=""
@@ -1046,16 +1193,20 @@ resolve_script_latest() {
     | sed -nE 's/^[[:space:]]*SH_VER="([^"]+)".*/\1/p' | head -n1 || true)
   if [[ -n $remote_ver ]]; then
     CACHED_SCRIPT_LATEST=$(normalize_ver "$remote_ver")
+    CACHED_SCRIPT_SOURCE="github-raw"
+  else
+    CACHED_SCRIPT_SOURCE="failed"
   fi
 }
 
 ensure_ss_links() {
   if [[ -f $SS_BIN_LEGACY && ! -L $SS_BIN_LEGACY && ! -e "${SS_BIN_LEGACY}.glibc-bak" ]]; then
-    mv "$SS_BIN_LEGACY" "${SS_BIN_LEGACY}.glibc-bak"
+    mv "$SS_BIN_LEGACY" "${SS_BIN_LEGACY}.glibc-bak" || return 1
   fi
-  ln -sfn "$SS_BIN_SVC" "$SS_BIN_LEGACY"
-  ln -sfn "$SS_BIN_SVC" "$SS_BIN_SERVER"
-  ln -sfn "$SS_BIN_SVC" "$SS_BIN_LOCAL"
+  ln -sfn "$SS_BIN_SVC" "$SS_BIN_LEGACY" || return 1
+  ln -sfn "$SS_BIN_SVC" "$SS_BIN_SERVER" || return 1
+  ln -sfn "$SS_BIN_SVC" "$SS_BIN_LOCAL" || return 1
+  return 0
 }
 
 stage_ss_binary() {
@@ -1090,7 +1241,11 @@ stage_ss_binary() {
     echo -e "${RED}shadowsocks-rust 解压失败或压缩包内未找到 ssservice.${RESET}" >&2
     return 1
   fi
-  install -m 0755 "$tmp/extract/ssservice" "$out_path"
+  if ! install -m 0755 "$tmp/extract/ssservice" "$out_path"; then
+    rm -rf "$tmp" "$out_path"
+    echo -e "${RED}ssservice 写入临时文件失败.${RESET}" >&2
+    return 1
+  fi
   rm -rf "$tmp"
   if ! "$out_path" --version >/dev/null 2>&1; then
     rm -f "$out_path"
@@ -1158,7 +1313,11 @@ stage_snell_binary() {
     echo -e "${RED}压缩包内未找到 snell-server.${RESET}" >&2
     return 1
   fi
-  install -m 0755 "$tmp/extract/snell-server" "$out_path"
+  if ! install -m 0755 "$tmp/extract/snell-server" "$out_path"; then
+    rm -rf "$tmp" "$out_path"
+    echo -e "${RED}snell-server 写入临时文件失败.${RESET}" >&2
+    return 1
+  fi
   rm -rf "$tmp"
   vout=$("$out_path" -v 2>&1 || true)
   if [[ -z $vout || $vout == *"error while loading shared libraries"* || $vout == *"Exec format error"* || $vout == *"cannot execute binary file"* ]]; then
@@ -1177,14 +1336,27 @@ download_snell_binary() {
 }
 
 stage_anytls_binary() {
-  local out_path=$1 ver_override=${2:-} go_arch ver ver_no_v digest="" tmp archive extracted
+  local out_path=$1 ver_override=${2:-} go_arch ver ver_no_v digest="" digest_status="" src_label="" tmp archive extracted
   go_arch=$(arch_singbox)
   if [[ -n $ver_override ]]; then
     ver=$ver_override
+    src_label="override"
+    if [[ $ver == "$SINGBOX_FALLBACK_VER" ]]; then
+      digest=$(singbox_pinned_sha256_for_arch "$go_arch")
+      digest_status=$([[ -n $digest ]] && printf 'pinned' || printf 'missing')
+    else
+      digest_status="missing"
+    fi
   else
     resolve_singbox_latest "$go_arch"
     ver=$CACHED_SINGBOX_TAG
     digest=$CACHED_SINGBOX_DIGEST
+    digest_status=$CACHED_SINGBOX_DIGEST_STATUS
+    src_label=${CACHED_SINGBOX_SOURCE:-unknown}
+  fi
+  if [[ $digest_status == "malformed" ]]; then
+    echo -e "${RED}sing-box 发布资产的 SHA256 摘要格式异常，已中止下载.${RESET}" >&2
+    return 1
   fi
   ver_no_v=${ver#v}
   archive="sing-box-${ver_no_v}-linux-${go_arch}.tar.gz"
@@ -1201,6 +1373,9 @@ stage_anytls_binary() {
       echo -e "${RED}sing-box SHA256 校验失败.${RESET}" >&2
       return 1
     fi
+    info "sing-box SHA256 校验通过 (${digest_status:-verified})."
+  else
+    note "提示: 当前未获取到 sing-box ${ver} 官方 SHA256 摘要 (来源: ${src_label})，跳过摘要校验。"
   fi
   mkdir -p "$tmp/extract"
   if ! tar -xzf "$tmp/$archive" -C "$tmp/extract" "sing-box-${ver_no_v}-linux-${go_arch}/sing-box" 2>/dev/null \
@@ -1215,7 +1390,11 @@ stage_anytls_binary() {
     echo -e "${RED}压缩包内未找到 sing-box.${RESET}" >&2
     return 1
   fi
-  install -m 0755 "$extracted" "$out_path"
+  if ! install -m 0755 "$extracted" "$out_path"; then
+    rm -rf "$tmp" "$out_path"
+    echo -e "${RED}sing-box 写入临时文件失败.${RESET}" >&2
+    return 1
+  fi
   rm -rf "$tmp"
   if ! "$out_path" version >/dev/null 2>&1; then
     rm -f "$out_path"
@@ -1250,11 +1429,11 @@ installed_snell_full_version() {
   local out="" ver=""
   if [[ -x $SNELL_BIN ]]; then
     out=$("$SNELL_BIN" -v 2>&1 | head -n1 || true)
-    ver=$(printf '%s' "$out" | grep -oE 'snell-server[[:space:]]+v?[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 || true)
+    ver=$(printf '%s' "$out" | grep -oE 'snell-server[[:space:]]+v?[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?' | head -n1 || true)
     if [[ -n $ver ]]; then
       ver=$(normalize_ver "$ver")
     else
-      ver=$(printf '%s' "$out" | grep -oE 'v[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 || true)
+      ver=$(printf '%s' "$out" | grep -oE 'v[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?' | head -n1 || true)
     fi
     if [[ -z $ver ]]; then
       ver=$(normalize_ver "$out")
@@ -2730,7 +2909,16 @@ svc_action_all() {
 }
 
 format_update_badge() {
-  case "${1:-unknown}" in
+  local cmp=${1:-unknown} src=${2:-}
+  if [[ $src == "fallback" || $src == "offline" || $src == "failed" ]]; then
+    if [[ $cmp == "lt" ]]; then
+      yn "保底(可更新)"
+    else
+      yn "未联网/保底"
+    fi
+    return 0
+  fi
+  case "$cmp" in
     eq) gn "最新" ;;
     lt) yn "可更新" ;;
     gt) cn "版本领先" ;;
@@ -2758,7 +2946,7 @@ wg_apt_cmp() {
 }
 
 check_updates() {
-  local any_proto=0 cur_v latest_v cmp snell_v=""
+  local any_proto=0 cur_v latest_v latest_disp cmp snell_v="" snell_src=""
   local need_ss=0 need_snell=0 need_anytls=0
   proto_installed ss && need_ss=1
   proto_installed socks && need_ss=1
@@ -2777,29 +2965,33 @@ check_updates() {
   (( need_anytls == 1 )) && resolve_singbox_latest "$(arch_singbox)"
 
   echo && echo -e "$(cn "组件版本与上游更新检查：")"
-  echo "————————————————————————————————————————————————————————————————————"
-  printf " %-22s %-18s %-18s %s\n" "组件" "当前版本" "上游最新" "状态"
-  echo "————————————————————————————————————————————————————————————————————"
+  echo "————————————————————————————————————————————————————————————————————————"
+  printf " %-22s %-18s %-20s %s\n" "组件" "当前版本" "上游最新" "状态"
+  echo "————————————————————————————————————————————————————————————————————————"
 
   cur_v="v${SH_VER}"
   latest_v=$CACHED_SCRIPT_LATEST
   cmp=$(ver_cmp "$cur_v" "$latest_v")
-  printf " %-22s %-18s %-18s %b\n" "ss-rust.sh" "$cur_v" "${latest_v:-无法获取}" "$(format_update_badge "$cmp")"
+  printf " %-22s %-18s %-20s %b\n" "ss-rust.sh" "$cur_v" "${latest_v:-无法获取}" "$(format_update_badge "$cmp" "$CACHED_SCRIPT_SOURCE")"
 
   if proto_installed ss; then
     any_proto=1
     cur_v=$(installed_ss_version)
     latest_v=$CACHED_SS_LATEST
+    latest_disp=${latest_v:-未知}
+    [[ $CACHED_SS_SOURCE == "fallback" || $CACHED_SS_SOURCE == "offline" ]] && latest_disp="${latest_disp} (保底)"
     cmp=$(ver_cmp "$cur_v" "$latest_v")
-    printf " %-22s %-18s %-18s %b\n" "ss (ss-rust)" "${cur_v:-未知}" "${latest_v:-未知}" "$(format_update_badge "$cmp")"
+    printf " %-22s %-18s %-20s %b\n" "ss (ss-rust)" "${cur_v:-未知}" "$latest_disp" "$(format_update_badge "$cmp" "$CACHED_SS_SOURCE")"
   fi
 
   if proto_installed socks; then
     any_proto=1
     cur_v=$(installed_ss_version)
     latest_v=$CACHED_SS_LATEST
+    latest_disp=${latest_v:-未知}
+    [[ $CACHED_SS_SOURCE == "fallback" || $CACHED_SS_SOURCE == "offline" ]] && latest_disp="${latest_disp} (保底)"
     cmp=$(ver_cmp "$cur_v" "$latest_v")
-    printf " %-22s %-18s %-18s %b\n" "socks (ss-rust)" "${cur_v:-未知}" "${latest_v:-未知}" "$(format_update_badge "$cmp")"
+    printf " %-22s %-18s %-20s %b\n" "socks (ss-rust)" "${cur_v:-未知}" "$latest_disp" "$(format_update_badge "$cmp" "$CACHED_SS_SOURCE")"
   fi
 
   if proto_installed snell; then
@@ -2807,19 +2999,25 @@ check_updates() {
     cur_v=$(installed_snell_full_version)
     if [[ $snell_v == "6" ]]; then
       latest_v=$CACHED_SNELL_V6_LATEST
+      snell_src=$CACHED_SNELL_V6_SOURCE
     else
       latest_v=$CACHED_SNELL_V5_LATEST
+      snell_src=$CACHED_SNELL_V5_SOURCE
     fi
+    latest_disp=${latest_v:-未知}
+    [[ $snell_src == "fallback" || $snell_src == "offline" ]] && latest_disp="${latest_disp} (保底)"
     cmp=$(ver_cmp "$cur_v" "$latest_v")
-    printf " %-22s %-18s %-18s %b\n" "snell (v${snell_v})" "${cur_v:-未知}" "${latest_v:-未知}" "$(format_update_badge "$cmp")"
+    printf " %-22s %-18s %-20s %b\n" "snell (v${snell_v})" "${cur_v:-未知}" "$latest_disp" "$(format_update_badge "$cmp" "$snell_src")"
   fi
 
   if proto_installed anytls; then
     any_proto=1
     cur_v=$(installed_anytls_version)
     latest_v=$CACHED_SINGBOX_TAG
+    latest_disp=${latest_v:-未知}
+    [[ $CACHED_SINGBOX_SOURCE == "fallback" || $CACHED_SINGBOX_SOURCE == "offline" ]] && latest_disp="${latest_disp} (保底)"
     cmp=$(ver_cmp "$cur_v" "$latest_v")
-    printf " %-22s %-18s %-18s %b\n" "anytls (sing-box)" "${cur_v:-未知}" "${latest_v:-未知}" "$(format_update_badge "$cmp")"
+    printf " %-22s %-18s %-20s %b\n" "anytls (sing-box)" "${cur_v:-未知}" "$latest_disp" "$(format_update_badge "$cmp" "$CACHED_SINGBOX_SOURCE")"
   fi
 
   if proto_installed wg; then
@@ -2827,22 +3025,24 @@ check_updates() {
     if wg_uses_anytls_binary; then
       cur_v=$(installed_anytls_version)
       latest_v=$CACHED_SINGBOX_TAG
+      latest_disp=${latest_v:-未知}
+      [[ $CACHED_SINGBOX_SOURCE == "fallback" || $CACHED_SINGBOX_SOURCE == "offline" ]] && latest_disp="${latest_disp} (保底)"
       cmp=$(ver_cmp "$cur_v" "$latest_v")
-      printf " %-22s %-18s %-18s %b\n" "wg (userspace)" "${cur_v:-未知}" "${latest_v:-未知}" "$(format_update_badge "$cmp")"
+      printf " %-22s %-18s %-20s %b\n" "wg (userspace)" "${cur_v:-未知}" "$latest_disp" "$(format_update_badge "$cmp" "$CACHED_SINGBOX_SOURCE")"
     else
       if [[ $SKIP_SYSTEMD == "1" ]]; then
         cur_v=$(wg_kernel_apt_installed)
-        printf " %-22s %-18s %-18s %b\n" "wg (kernel)" "${cur_v:-系统内核}" "apt源(已跳过)" "$(format_update_badge unknown)"
+        printf " %-22s %-18s %-20s %b\n" "wg (kernel)" "${cur_v:-系统内核}" "apt源(已跳过)" "$(format_update_badge unknown offline)"
       else
         cur_v=$(wg_kernel_apt_installed)
         latest_v=$(wg_kernel_apt_candidate)
         cmp=$(wg_apt_cmp "$cur_v" "$latest_v")
-        printf " %-22s %-18s %-18s %b\n" "wg (kernel/apt)" "${cur_v:-未知}" "${latest_v:-未知}" "$(format_update_badge "$cmp")"
+        printf " %-22s %-18s %-20s %b\n" "wg (kernel/apt)" "${cur_v:-未知}" "${latest_v:-未知}" "$(format_update_badge "$cmp")"
       fi
     fi
   fi
 
-  echo "————————————————————————————————————————————————————————————————————"
+  echo "————————————————————————————————————————————————————————————————————————"
   if (( any_proto == 0 )); then
     note "当前尚未安装任何协议组件。"
   fi
@@ -2850,6 +3050,51 @@ check_updates() {
     note "检测到 Snell 上游已发布新主版本 ${CACHED_SNELL_NEW_MAJOR}，建议先更新 ss-rust.sh 以获取新主版本配置适配。"
   fi
   echo
+}
+
+snapshot_link_state() {
+  local p=$1
+  if [[ -L $p ]]; then
+    printf 'symlink:%s' "$(readlink "$p" 2>/dev/null || true)"
+  elif [[ -e $p ]]; then
+    printf 'file'
+  else
+    printf 'absent'
+  fi
+}
+
+restore_link_state() {
+  local p=$1 snap=$2
+  case "$snap" in
+    symlink:*)
+      local target=${snap#symlink:}
+      [[ -n $target ]] || return 1
+      ln -sfn "$target" "$p" || return 1
+      ;;
+    absent)
+      rm -f "$p" || return 1
+      ;;
+    file)
+      if [[ $p == "$SS_BIN_LEGACY" && -e "${SS_BIN_LEGACY}.glibc-bak" && ( ! -e $p || -L $p ) ]]; then
+        mv -f "${SS_BIN_LEGACY}.glibc-bak" "$p" || return 1
+      fi
+      ;;
+  esac
+  return 0
+}
+
+snapshot_ss_links() {
+  SNAP_SS_LEGACY=$(snapshot_link_state "$SS_BIN_LEGACY")
+  SNAP_SS_SERVER=$(snapshot_link_state "$SS_BIN_SERVER")
+  SNAP_SS_LOCAL=$(snapshot_link_state "$SS_BIN_LOCAL")
+}
+
+restore_ss_links() {
+  local ok=0
+  restore_link_state "$SS_BIN_LEGACY" "$SNAP_SS_LEGACY" || ok=1
+  restore_link_state "$SS_BIN_SERVER" "$SNAP_SS_SERVER" || ok=1
+  restore_link_state "$SS_BIN_LOCAL" "$SNAP_SS_LOCAL" || ok=1
+  return "$ok"
 }
 
 update_ss_component() {
@@ -2862,7 +3107,10 @@ update_ss_component() {
     return 0
   fi
 
-  ensure_bindir
+  if ! ensure_bindir; then
+    echo -e "${RED}创建二进制目录失败: ${BINDIR}${RESET}" >&2
+    return 1
+  fi
   staged="${SS_BIN_SVC}.new.$$"
   bak="${SS_BIN_SVC}.update-bak.$$"
   if ! stage_ss_binary "$staged" "$CACHED_SS_LATEST"; then
@@ -2870,49 +3118,85 @@ update_ss_component() {
     return 1
   fi
 
-  if [[ -e $SS_BIN_SVC ]]; then
-    cp -pf "$SS_BIN_SVC" "$bak"
+  if [[ ! -e $SS_BIN_SVC ]]; then
+    rm -f "$staged"
+    echo -e "${RED}未找到现有 ssservice 二进制: ${SS_BIN_SVC}${RESET}" >&2
+    return 1
   fi
-  mv -f "$staged" "$SS_BIN_SVC"
-  ensure_ss_links
+  if ! cp -pf "$SS_BIN_SVC" "$bak"; then
+    rm -f "$staged" "$bak"
+    echo -e "${RED}创建 ssservice 备份失败，已中止更新.${RESET}" >&2
+    return 1
+  fi
 
-  local failed=0 ss_p socks_p
+  local was_run_ss=0 was_run_socks=0
   if [[ $SKIP_SYSTEMD != "1" ]]; then
-    if proto_installed ss; then
+    proto_installed ss && proto_running ss && was_run_ss=1
+    proto_installed socks && proto_running socks && was_run_socks=1
+  fi
+  snapshot_ss_links
+
+  if ! mv -f "$staged" "$SS_BIN_SVC"; then
+    rm -f "$staged"
+    echo -e "${RED}替换 ssservice 二进制失败，原二进制未改动 (备份保留于 ${bak}).${RESET}" >&2
+    return 1
+  fi
+
+  local failed=0 ss_p socks_p new_v=""
+  if ! ensure_ss_links; then
+    failed=1
+  fi
+  if (( failed == 0 )) && [[ $SKIP_SYSTEMD != "1" ]]; then
+    if (( was_run_ss == 1 )); then
       ss_p=$(config_port_for ss || true)
-      if [[ -n $ss_p ]]; then
-        systemd_apply_and_verify_soft ss "$ss_p" || failed=1
-      else
-        systemctl restart "$(unit_name_for ss)" || failed=1
-      fi
+      systemd_restart_and_verify_soft ss "$ss_p" || failed=1
     fi
-    if (( failed == 0 )) && proto_installed socks; then
+    if (( failed == 0 && was_run_socks == 1 )); then
       socks_p=$(config_port_for socks || true)
-      if [[ -n $socks_p ]]; then
-        systemd_apply_and_verify_soft socks "$socks_p" || failed=1
-      else
-        systemctl restart "$(unit_name_for socks)" || failed=1
-      fi
+      systemd_restart_and_verify_soft socks "$socks_p" || failed=1
     fi
+  fi
+  if (( failed == 0 )); then
+    new_v=$(installed_ss_version)
+    [[ -n $new_v ]] || failed=1
   fi
 
   if (( failed != 0 )); then
-    note "shadowsocks-rust 更新后服务校验失败，正在自动回滚至旧版本..."
-    if [[ -f $bak ]]; then
-      mv -f "$bak" "$SS_BIN_SVC"
-      ensure_ss_links
+    note "shadowsocks-rust 更新校验失败，正在自动回滚至旧版本..."
+    local rb_ok=1 rb_tmp="${SS_BIN_SVC}.rb.$$" rb_v=""
+    if [[ ! -f $bak ]]; then
+      rb_ok=0
+    elif ! cp -pf "$bak" "$rb_tmp" || ! mv -f "$rb_tmp" "$SS_BIN_SVC"; then
+      rm -f "$rb_tmp"
+      rb_ok=0
+    fi
+    if (( rb_ok == 1 )); then
+      rb_v=$(installed_ss_version)
+      [[ -n $rb_v ]] || rb_ok=0
+    fi
+    if ! restore_ss_links; then
+      rb_ok=0
     fi
     if [[ $SKIP_SYSTEMD != "1" ]]; then
-      proto_installed ss && systemctl restart "$(unit_name_for ss)" >/dev/null 2>&1 || true
-      proto_installed socks && systemctl restart "$(unit_name_for socks)" >/dev/null 2>&1 || true
+      if (( was_run_ss == 1 )); then
+        ss_p=$(config_port_for ss || true)
+        systemd_restart_and_verify_soft ss "$ss_p" || rb_ok=0
+      fi
+      if (( was_run_socks == 1 )); then
+        socks_p=$(config_port_for socks || true)
+        systemd_restart_and_verify_soft socks "$socks_p" || rb_ok=0
+      fi
     fi
-    echo -e "${RED}shadowsocks-rust 更新失败，已回滚到原版本 (${cur:-unknown}).${RESET}" >&2
+    if (( rb_ok == 1 )); then
+      rm -f "$bak"
+      echo -e "${RED}shadowsocks-rust 更新失败，已成功回滚到原版本 (${rb_v:-${cur:-unknown}}).${RESET}" >&2
+    else
+      echo -e "${RED}shadowsocks-rust 更新失败，且自动回滚未完全成功！请检查服务状态并手动处理备份: ${bak}${RESET}" >&2
+    fi
     return 1
   fi
 
   rm -f "$bak"
-  local new_v
-  new_v=$(installed_ss_version)
   info "shadowsocks-rust 已更新: ${cur:-未知} -> ${new_v:-$CACHED_SS_LATEST}"
   return 0
 }
@@ -2937,7 +3221,10 @@ update_snell_component() {
     return 0
   fi
 
-  ensure_bindir
+  if ! ensure_bindir; then
+    echo -e "${RED}创建二进制目录失败: ${BINDIR}${RESET}" >&2
+    return 1
+  fi
   staged="${SNELL_BIN}.new.$$"
   bak="${SNELL_BIN}.update-bak.$$"
   if ! stage_snell_binary "$major" "$staged" "$latest"; then
@@ -2945,37 +3232,73 @@ update_snell_component() {
     return 1
   fi
 
-  if [[ -e $SNELL_BIN ]]; then
-    cp -pf "$SNELL_BIN" "$bak"
+  if [[ ! -e $SNELL_BIN ]]; then
+    rm -f "$staged"
+    echo -e "${RED}未找到现有 snell-server 二进制: ${SNELL_BIN}${RESET}" >&2
+    return 1
   fi
-  mv -f "$staged" "$SNELL_BIN"
+  if ! cp -pf "$SNELL_BIN" "$bak"; then
+    rm -f "$staged" "$bak"
+    echo -e "${RED}创建 Snell 备份失败，已中止更新.${RESET}" >&2
+    return 1
+  fi
 
-  local failed=0
-  if [[ $SKIP_SYSTEMD != "1" ]] && proto_installed snell; then
+  local was_run=0
+  if [[ $SKIP_SYSTEMD != "1" ]] && proto_installed snell && proto_running snell; then
+    was_run=1
+  fi
+
+  if ! mv -f "$staged" "$SNELL_BIN"; then
+    rm -f "$staged"
+    echo -e "${RED}替换 snell-server 二进制失败，原文件未改动 (备份保留于 ${bak}).${RESET}" >&2
+    return 1
+  fi
+
+  local failed=0 new_v=""
+  if [[ $SKIP_SYSTEMD != "1" ]] && (( was_run == 1 )); then
     port=$(config_port_for snell || true)
-    if [[ -n $port ]]; then
-      systemd_apply_and_verify_soft snell "$port" || failed=1
-    else
-      systemctl restart "$(unit_name_for snell)" || failed=1
+    systemd_restart_and_verify_soft snell "$port" || failed=1
+  fi
+  if (( failed == 0 )); then
+    new_v=$(installed_snell_full_version)
+    [[ -n $new_v ]] || failed=1
+  fi
+  if (( failed == 0 )); then
+    if ! write_snell_meta "$major" "${SNELL_LAST_DOWNLOADED_VER:-$latest}"; then
+      failed=1
     fi
   fi
 
   if (( failed != 0 )); then
-    note "Snell 更新后服务校验失败，正在自动回滚至旧版本..."
-    if [[ -f $bak ]]; then
-      mv -f "$bak" "$SNELL_BIN"
+    note "Snell 更新校验失败，正在自动回滚至旧版本..."
+    local rb_ok=1 rb_tmp="${SNELL_BIN}.rb.$$" rb_v=""
+    if [[ ! -f $bak ]]; then
+      rb_ok=0
+    elif ! cp -pf "$bak" "$rb_tmp" || ! mv -f "$rb_tmp" "$SNELL_BIN"; then
+      rm -f "$rb_tmp"
+      rb_ok=0
     fi
-    if [[ $SKIP_SYSTEMD != "1" ]] && proto_installed snell; then
-      systemctl restart "$(unit_name_for snell)" >/dev/null 2>&1 || true
+    if (( rb_ok == 1 )); then
+      [[ -x $SNELL_BIN ]] || rb_ok=0
+      if (( rb_ok == 1 )); then
+        rb_v=$(installed_snell_full_version)
+        [[ -n $rb_v ]] || rb_ok=0
+      fi
     fi
-    echo -e "${RED}Snell 更新失败，已回滚到原版本 (${cur:-unknown}).${RESET}" >&2
+    if [[ $SKIP_SYSTEMD != "1" ]] && (( was_run == 1 )); then
+      port=$(config_port_for snell || true)
+      systemd_restart_and_verify_soft snell "$port" || rb_ok=0
+    fi
+    if (( rb_ok == 1 )); then
+      rm -f "$bak"
+      echo -e "${RED}Snell 更新失败，已成功回滚到原版本 (${rb_v:-${cur:-unknown}}).${RESET}" >&2
+    else
+      echo -e "${RED}Snell 更新失败，且自动回滚未完全成功！请检查服务状态并手动处理备份: ${bak}${RESET}" >&2
+    fi
     return 1
   fi
 
   rm -f "$bak"
-  write_snell_meta "$major" "${SNELL_LAST_DOWNLOADED_VER:-$latest}"
-  local new_v
-  new_v=$(installed_snell_full_version)
   info "Snell (v${major}) 已更新: ${cur:-未知} -> ${new_v:-$latest}"
   return 0
 }
@@ -2990,7 +3313,10 @@ update_anytls_component() {
     return 0
   fi
 
-  ensure_bindir
+  if ! ensure_bindir; then
+    echo -e "${RED}创建二进制目录失败: ${BINDIR}${RESET}" >&2
+    return 1
+  fi
   staged="${ANYTLS_BIN}.new.$$"
   bak="${ANYTLS_BIN}.update-bak.$$"
   if ! stage_anytls_binary "$staged"; then
@@ -3015,12 +3341,30 @@ update_anytls_component() {
     fi
   fi
 
-  if [[ -e $ANYTLS_BIN ]]; then
-    cp -pf "$ANYTLS_BIN" "$bak"
+  if [[ ! -e $ANYTLS_BIN ]]; then
+    rm -f "$staged"
+    echo -e "${RED}未找到现有 sing-box 二进制: ${ANYTLS_BIN}${RESET}" >&2
+    return 1
   fi
-  mv -f "$staged" "$ANYTLS_BIN"
+  if ! cp -pf "$ANYTLS_BIN" "$bak"; then
+    rm -f "$staged" "$bak"
+    echo -e "${RED}创建 sing-box 备份失败，已中止更新.${RESET}" >&2
+    return 1
+  fi
 
-  local failed=0 any_p wg_p
+  local was_run_any=0 was_run_wg=0
+  if [[ $SKIP_SYSTEMD != "1" ]]; then
+    proto_installed anytls && proto_running anytls && was_run_any=1
+    wg_uses_anytls_binary && proto_running wg && was_run_wg=1
+  fi
+
+  if ! mv -f "$staged" "$ANYTLS_BIN"; then
+    rm -f "$staged"
+    echo -e "${RED}替换 sing-box 二进制失败，原文件未改动 (备份保留于 ${bak}).${RESET}" >&2
+    return 1
+  fi
+
+  local failed=0 any_p wg_p new_v=""
   if proto_installed anytls && ! "$ANYTLS_BIN" check -c "$ANYTLS_CFG" >/dev/null 2>&1; then
     failed=1
   fi
@@ -3028,40 +3372,53 @@ update_anytls_component() {
     failed=1
   fi
   if (( failed == 0 )) && [[ $SKIP_SYSTEMD != "1" ]]; then
-    if proto_installed anytls; then
+    if (( was_run_any == 1 )); then
       any_p=$(config_port_for anytls || true)
-      if [[ -n $any_p ]]; then
-        systemd_apply_and_verify_soft anytls "$any_p" || failed=1
-      else
-        systemctl restart "$(unit_name_for anytls)" || failed=1
-      fi
+      systemd_restart_and_verify_soft anytls "$any_p" || failed=1
     fi
-    if (( failed == 0 )) && wg_uses_anytls_binary; then
+    if (( failed == 0 && was_run_wg == 1 )); then
       wg_p=$(config_port_for wg || true)
-      if [[ -n $wg_p ]]; then
-        systemd_apply_and_verify_soft wg "$wg_p" || failed=1
-      else
-        systemctl restart "$(unit_name_for wg)" || failed=1
-      fi
+      systemd_restart_and_verify_soft wg "$wg_p" || failed=1
     fi
+  fi
+  if (( failed == 0 )); then
+    new_v=$(installed_anytls_version)
+    [[ -n $new_v ]] || failed=1
   fi
 
   if (( failed != 0 )); then
     note "sing-box 更新后校验失败，正在自动回滚至旧版本..."
-    if [[ -f $bak ]]; then
-      mv -f "$bak" "$ANYTLS_BIN"
+    local rb_ok=1 rb_tmp="${ANYTLS_BIN}.rb.$$" rb_v=""
+    if [[ ! -f $bak ]]; then
+      rb_ok=0
+    elif ! cp -pf "$bak" "$rb_tmp" || ! mv -f "$rb_tmp" "$ANYTLS_BIN"; then
+      rm -f "$rb_tmp"
+      rb_ok=0
+    fi
+    if (( rb_ok == 1 )); then
+      rb_v=$(installed_anytls_version)
+      [[ -n $rb_v ]] || rb_ok=0
     fi
     if [[ $SKIP_SYSTEMD != "1" ]]; then
-      proto_installed anytls && systemctl restart "$(unit_name_for anytls)" >/dev/null 2>&1 || true
-      wg_uses_anytls_binary && systemctl restart "$(unit_name_for wg)" >/dev/null 2>&1 || true
+      if (( was_run_any == 1 )); then
+        any_p=$(config_port_for anytls || true)
+        systemd_restart_and_verify_soft anytls "$any_p" || rb_ok=0
+      fi
+      if (( was_run_wg == 1 )); then
+        wg_p=$(config_port_for wg || true)
+        systemd_restart_and_verify_soft wg "$wg_p" || rb_ok=0
+      fi
     fi
-    echo -e "${RED}sing-box 更新失败，已回滚到原版本 (${cur:-unknown}).${RESET}" >&2
+    if (( rb_ok == 1 )); then
+      rm -f "$bak"
+      echo -e "${RED}sing-box 更新失败，已成功回滚到原版本 (${rb_v:-${cur:-unknown}}).${RESET}" >&2
+    else
+      echo -e "${RED}sing-box 更新失败，且自动回滚未完全成功！请检查服务状态并手动处理备份: ${bak}${RESET}" >&2
+    fi
     return 1
   fi
 
   rm -f "$bak"
-  local new_v
-  new_v=$(installed_anytls_version)
   info "sing-box (AnyTLS/WG) 已更新: ${cur:-未知} -> ${new_v:-$CACHED_SINGBOX_TAG}"
   return 0
 }
@@ -3149,7 +3506,7 @@ do_update_target() {
         return 0
       fi
       if (( had_error != 0 )); then
-        echo -e "${RED}部分组件更新失败（失败项已自动回滚），请查看上方日志.${RESET}" >&2
+        echo -e "${RED}部分组件更新失败，请查看上方各组件的回滚或恢复状态.${RESET}" >&2
         return 1
       fi
       info "所有已安装组件检查与更新完成，配置完整保留。"
@@ -3252,7 +3609,7 @@ view_status() {
 }
 
 update_sh() {
-  local force=${1:-0} cur="v${SH_VER}" tmp new_ver cmp
+  local force=${1:-0} cur="v${SH_VER}" dest_dir tmp bak new_ver_raw new_ver cmp
   if [[ $force != "1" ]]; then
     resolve_script_latest
     if [[ -n $CACHED_SCRIPT_LATEST ]]; then
@@ -3264,7 +3621,9 @@ update_sh() {
       info "发现新版本脚本: ${cur} -> ${CACHED_SCRIPT_LATEST}，准备更新..."
     fi
   fi
-  tmp=$(mktemp)
+  dest_dir=$(dirname -- "$0")
+  [[ -w $dest_dir ]] || die "脚本所在目录不可写: ${dest_dir}"
+  tmp=$(mktemp "${dest_dir}/.ss-rust.sh.new.XXXXXX") || die '创建临时文件失败.'
   if ! curl -fsSL --retry 3 --max-time "$UPSTREAM_TIMEOUT" -o "$tmp" "$SELF_URL"; then
     rm -f "$tmp"
     die '脚本更新失败.'
@@ -3273,10 +3632,32 @@ update_sh() {
     rm -f "$tmp"
     die '下载的脚本校验失败.'
   fi
-  new_ver=$(sed -nE 's/^[[:space:]]*SH_VER="([^"]+)".*/\1/p' "$tmp" | head -n1 || true)
-  chmod 0755 "$tmp"
-  mv -f "$tmp" "$0"
-  info "脚本已更新到最新版 (v${new_ver:-unknown})，请重新运行生效."
+  new_ver_raw=$(sed -nE 's/^[[:space:]]*SH_VER="([^"]+)".*/\1/p' "$tmp" | head -n1 || true)
+  new_ver=$(normalize_ver "$new_ver_raw")
+  if [[ ! $new_ver =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    rm -f "$tmp"
+    die "下载的脚本版本号无效: ${new_ver_raw:-empty}"
+  fi
+  if [[ $force != "1" ]]; then
+    cmp=$(ver_cmp "$cur" "$new_ver")
+    if [[ $cmp == "eq" || $cmp == "gt" ]]; then
+      rm -f "$tmp"
+      info "远端脚本版本 (${new_ver}) 不高于当前版本 (${cur})，已跳过覆盖（如需强制覆盖请使用 --force）."
+      return 0
+    fi
+  fi
+  bak="${dest_dir}/.ss-rust.sh.bak.$$"
+  if [[ -e $0 ]] && ! cp -pf "$0" "$bak"; then
+    rm -f "$tmp" "$bak"
+    die '备份当前脚本失败，已中止更新.'
+  fi
+  chmod 0755 "$tmp" || { rm -f "$tmp" "$bak"; die '设置脚本权限失败.'; }
+  if ! mv -f "$tmp" "$0"; then
+    rm -f "$tmp"
+    die "替换脚本失败，备份保留于 ${bak}."
+  fi
+  rm -f "$bak"
+  info "脚本已更新到最新版 (${new_ver})，请重新运行生效."
   exit 0
 }
 
@@ -3856,76 +4237,246 @@ legacy_is_managed_unit() {
   esac
 }
 
-legacy_path_safe_to_delete() {
-  local full=$1 allow_legacy_ss_cfg=${2:-0} rel norm_cfg
+legacy_canonical_rel() {
+  local full=$1 parent base canon_parent canon_full canon_root rel
   [[ -n $full ]] || return 1
+  [[ $full != *$'\n'* && $full != *$'\r'* ]] || return 1
+  [[ ! $full =~ [[:cntrl:]] ]] || return 1
+  [[ $full == /* ]] || return 1
+  [[ $full != *//* ]] || return 1
+  [[ $full != */../* && $full != */.. && $full != ../* && $full != .. ]] || return 1
+  [[ $full != */./* && $full != */. ]] || return 1
+
   while [[ $full != "/" && $full == */ ]]; do
     full=${full%/}
   done
   [[ -n $full && $full != "/" ]] || return 1
 
-  if [[ -n $LEGACY_ROOT ]]; then
-    [[ $full == "${LEGACY_ROOT}"/* ]] || return 1
-    rel=${full#"$LEGACY_ROOT"}
-  else
-    rel=$full
-  fi
-  while [[ $rel != "/" && $rel == */ ]]; do
-    rel=${rel%/}
-  done
+  parent=$(dirname -- "$full")
+  base=$(basename -- "$full")
+  [[ -n $base && $base != "." && $base != ".." && $base != */* ]] || return 1
 
-  case "$rel" in
-    ""|"/"|"/etc"|"/etc/systemd"|"/etc/systemd/system"|"/etc/systemd/system/multi-user.target.wants"| \
-    "/etc/wireguard"|"/etc/sysctl.d"|"/usr"|"/usr/bin"|"/usr/sbin"|"/usr/local"|"/usr/local/bin"| \
-    "/usr/local/sbin"|"/usr/local/etc"|"/usr/local/share"|"/root"|"/home"|"/var"|"/opt"| \
-    "/lib"|"/lib/systemd"|"/lib/systemd/system"|"/usr/lib"|"/usr/lib/systemd"|"/usr/lib/systemd/system"|"/tmp")
+  if [[ -d $parent ]]; then
+    canon_parent=$(readlink -f -- "$parent" 2>/dev/null || true)
+  else
+    canon_parent=$(readlink -m -- "$parent" 2>/dev/null || true)
+  fi
+  [[ -n $canon_parent ]] || return 1
+  canon_full="${canon_parent%/}/${base}"
+
+  if [[ -n $LEGACY_ROOT ]]; then
+    if [[ -d $LEGACY_ROOT ]]; then
+      canon_root=$(readlink -f -- "$LEGACY_ROOT" 2>/dev/null || true)
+    else
+      canon_root=$(readlink -m -- "$LEGACY_ROOT" 2>/dev/null || true)
+    fi
+    [[ -n $canon_root && $canon_root != "/" ]] || return 1
+    canon_root=${canon_root%/}
+    if [[ $canon_parent != "$canon_root" && $canon_parent != "${canon_root}/"* ]]; then
       return 1
+    fi
+    rel=${canon_full#"$canon_root"}
+  else
+    rel=$canon_full
+  fi
+  printf '%s' "$rel"
+}
+
+legacy_unit_name_allowed() {
+  local u=$1 allow_legacy_ss_cfg=${2:-0}
+  [[ -n $u && $u != */* && $u =~ ^[A-Za-z0-9_.@-]+$ ]] || return 1
+  if legacy_is_managed_unit "$u"; then
+    if [[ $allow_legacy_ss_cfg == "1" && $u == "$SS_UNIT_NAME" ]] && ! proto_installed ss; then
+      return 0
+    fi
+    return 1
+  fi
+  case "$u" in
+    shadowsocks-libev.service|shadowsocks-libev-server@*.service|ss-libev.service| \
+    shadowsocks-rust.service|shadowsocks-rust@*.service|ssserver.service|ss-server.service| \
+    shadowsocks.service|shadowsocks-go.service|go-shadowsocks2.service|shadowsocksr.service|ssr.service| \
+    danted.service|gost.service|gost@*.service|microsocks.service|3proxy.service| \
+    snell.service|snell-server.service|snell@*.service|snell-v*.service| \
+    anytls.service|anytls-server.service|anytls-rs.service| \
+    sing-box.service|sing-box@*.service|singbox.service| \
+    awg-quick@*.service|xray.service|xray@*.service|v2ray.service|v2ray@*.service| \
+    hysteria-server.service|hysteria-server@*.service|hysteria.service|hy2.service| \
+    tuic.service|tuic-server.service|trojan.service|trojan-go.service|trojan-gfw.service| \
+    x-ui.service|3x-ui.service|mihomo.service|clash.service|clash-meta.service)
+      return 0
       ;;
-    /etc/ss-rust)
+    wg-quick@*.service)
+      local wg_if=${u#wg-quick@}
+      wg_if=${wg_if%.service}
+      [[ -n $wg_if && $wg_if != "$WG_IFACE" && $wg_if =~ ^[A-Za-z0-9_.-]+$ ]]
+      return $?
+      ;;
+    *)
       return 1
-      ;;
-    /etc/ss-rust/*)
-      if [[ $allow_legacy_ss_cfg == "1" ]] && ! proto_installed ss && [[ $rel == "/etc/ss-rust/config.json" ]]; then
-        :
-      else
-        return 1
-      fi
       ;;
   esac
+}
 
-  norm_cfg=${CFGDIR%/}
-  if [[ -n $norm_cfg && ( $full == "$norm_cfg" || $full == "${norm_cfg}/"* ) ]]; then
-    if [[ $allow_legacy_ss_cfg == "1" ]] && ! proto_installed ss && [[ $full == "${norm_cfg}/config.json" ]]; then
+legacy_path_allowed_for_deletion() {
+  local full=$1 kind=${2:-file} allow_legacy_ss_cfg=${3:-0} rel canon_full norm_cfg
+  rel=$(legacy_canonical_rel "$full") || return 1
+
+  if [[ -e $full || -L $full ]]; then
+    if [[ $kind == "dir" ]]; then
+      [[ ! -L $full && -d $full ]] || return 1
+    else
+      [[ -L $full || -f $full ]] || return 1
+    fi
+  fi
+
+  norm_cfg=$(readlink -m -- "${CFGDIR%/}" 2>/dev/null || printf '%s' "${CFGDIR%/}")
+  canon_full=$(readlink -m -- "$full" 2>/dev/null || printf '%s' "$full")
+  if [[ -n $norm_cfg && ( $canon_full == "$norm_cfg" || $canon_full == "${norm_cfg}/"* ) ]]; then
+    if [[ $kind == "file" && $allow_legacy_ss_cfg == "1" ]] && ! proto_installed ss && [[ $canon_full == "${norm_cfg}/config.json" ]]; then
       :
     else
       return 1
     fi
   fi
-  if [[ $full == "$WG_KERNEL_CFG" || $rel == "/etc/wireguard/${WG_IFACE}.conf" ]]; then
+  if [[ $canon_full == "$WG_KERNEL_CFG" || $rel == "/etc/wireguard/${WG_IFACE}.conf" ]]; then
     return 1
   fi
 
-  if proto_installed ss || proto_installed socks; then
-    case "$full" in
-      "$SS_BIN_SVC"|"$SS_BIN_SERVER"|"$SS_BIN_LOCAL"|"$SS_BIN_LEGACY") return 1 ;;
-    esac
+  if [[ $kind == "dir" ]]; then
     case "$rel" in
-      "/usr/local/bin/ssservice"|"/usr/local/bin/ssserver"|"/usr/local/bin/sslocal"|"/usr/local/bin/ss-rust") return 1 ;;
+      /etc/shadowsocks-libev|/etc/shadowsocks-rust|/etc/shadowsocks-go|/etc/shadowsocksr| \
+      /etc/gost|/etc/3proxy|/etc/snell|/usr/local/snell|/root/snell|/opt/snell| \
+      /etc/anytls|/usr/local/etc/anytls|/usr/local/anytls|/etc/sing-box|/usr/local/etc/sing-box| \
+      /etc/amnezia/amneziawg|/usr/local/etc/xray|/etc/xray|/usr/local/share/xray| \
+      /usr/local/etc/v2ray|/etc/v2ray|/usr/local/share/v2ray|/etc/hysteria|/etc/tuic| \
+      /etc/trojan|/etc/trojan-go|/usr/local/etc/trojan|/usr/local/x-ui|/etc/x-ui| \
+      /etc/mihomo|/etc/clash)
+        return 0
+        ;;
+      *)
+        return 1
+        ;;
     esac
   fi
-  if proto_installed snell; then
-    [[ $full == "$SNELL_BIN" || $rel == "/usr/local/bin/snell-server" ]] && return 1
+
+  # kind == "file"
+  local allowed=0
+  case "$rel" in
+    /etc/systemd/system/multi-user.target.wants/*.service)
+      local u=${rel#/etc/systemd/system/multi-user.target.wants/}
+      legacy_unit_name_allowed "$u" "$allow_legacy_ss_cfg" && allowed=1
+      ;;
+    /etc/systemd/system/*.service)
+      local u=${rel#/etc/systemd/system/}
+      legacy_unit_name_allowed "$u" "$allow_legacy_ss_cfg" && allowed=1
+      ;;
+    /etc/wireguard/*.conf)
+      local wg_base=${rel#/etc/wireguard/}
+      local wg_if=${wg_base%.conf}
+      if [[ $wg_base != */* && -n $wg_if && $wg_if != "$WG_IFACE" && $wg_if =~ ^[A-Za-z0-9_.-]+$ ]]; then
+        allowed=1
+      fi
+      ;;
+    /etc/ss-rust/config.json)
+      if [[ $allow_legacy_ss_cfg == "1" ]] && ! proto_installed ss; then
+        allowed=1
+      fi
+      ;;
+    /etc/shadowsocks.json|/etc/ss-rust.json|/etc/danted.conf|/etc/3proxy.cfg|/etc/snell-server.conf|/etc/snell.conf| \
+    /usr/local/bin/ss-server|/usr/local/bin/ssserver|/usr/bin/ssserver| \
+    /usr/local/bin/ss-rust|/usr/local/bin/ss-rust.glibc-bak| \
+    /usr/local/bin/go-shadowsocks2|/usr/local/bin/shadowsocks-server| \
+    /usr/local/bin/gost|/usr/bin/gost|/usr/local/bin/microsocks|/usr/local/bin/3proxy| \
+    /usr/local/bin/snell-server|/usr/bin/snell-server|/usr/local/snell/snell-server| \
+    /usr/local/bin/anytls-server|/usr/bin/anytls-server|/usr/local/bin/anytls-rs|/usr/local/anytls/anytls-server| \
+    /usr/local/bin/sing-box|/usr/bin/sing-box|/usr/local/bin/amneziawg-go|/usr/bin/awg| \
+    /usr/local/bin/xray|/usr/bin/xray|/usr/local/bin/v2ray|/usr/bin/v2ray| \
+    /usr/local/bin/hysteria|/usr/bin/hysteria|/usr/local/bin/tuic-server|/usr/local/bin/tuic| \
+    /usr/local/bin/trojan|/usr/local/bin/trojan-go|/usr/bin/x-ui|/usr/local/bin/x-ui|/usr/local/x-ui/x-ui| \
+    /usr/local/bin/mihomo|/usr/local/bin/clash|/usr/local/bin/clash-meta)
+      allowed=1
+      ;;
+  esac
+  (( allowed == 1 )) || return 1
+
+  # 保护本脚本已安装协议正在使用的二进制与符号链接
+  case "$rel" in
+    /usr/local/bin/ssservice|/usr/local/bin/ssserver|/usr/local/bin/sslocal)
+      if proto_installed ss || proto_installed socks; then
+        return 1
+      fi
+      ;;
+    /usr/local/bin/ss-rust)
+      if proto_installed ss || proto_installed socks; then
+        if [[ -L $full ]]; then
+          local ss_link_target="" expected_svc=""
+          ss_link_target=$(readlink -f -- "$full" 2>/dev/null || true)
+          expected_svc=$(readlink -f -- "$SS_BIN_SVC" 2>/dev/null || printf '%s' "$SS_BIN_SVC")
+          if [[ $ss_link_target == "$expected_svc" || $ss_link_target == "$(legacy_path "/usr/local/bin/ssservice")" ]]; then
+            return 1
+          fi
+        fi
+      fi
+      ;;
+    /usr/local/bin/snell-server)
+      proto_installed snell && return 1
+      ;;
+    /usr/local/bin/ss-rust-anytls)
+      if proto_installed anytls || wg_uses_anytls_binary; then
+        return 1
+      fi
+      ;;
+  esac
+  if [[ $canon_full == "$SS_BIN_SVC" || $canon_full == "$SS_BIN_SERVER" || $canon_full == "$SS_BIN_LOCAL" ]]; then
+    if proto_installed ss || proto_installed socks; then
+      return 1
+    fi
   fi
-  if proto_installed anytls || wg_uses_anytls_binary; then
-    [[ $full == "$ANYTLS_BIN" || $rel == "/usr/local/bin/ss-rust-anytls" ]] && return 1
+  [[ $canon_full == "$SNELL_BIN" ]] && proto_installed snell && return 1
+  if [[ $canon_full == "$ANYTLS_BIN" ]] && { proto_installed anytls || wg_uses_anytls_binary; }; then
+    return 1
   fi
 
   if [[ -z $LEGACY_ROOT && $SKIP_SYSTEMD != "1" ]] && [[ $rel == /usr/* || $rel == /bin/* || $rel == /sbin/* || $rel == /lib/* ]]; then
-    if command -v dpkg >/dev/null 2>&1 && dpkg -S "$full" >/dev/null 2>&1; then
+    if command -v dpkg >/dev/null 2>&1 && dpkg -S "$canon_full" >/dev/null 2>&1; then
       return 1
     fi
   fi
 
+  return 0
+}
+
+legacy_path_safe_to_delete() {
+  local full=$1 allow_legacy_ss_cfg=${2:-0} kind="file"
+  if [[ ! -L $full && -d $full ]]; then
+    kind="dir"
+  fi
+  legacy_path_allowed_for_deletion "$full" "$kind" "$allow_legacy_ss_cfg"
+}
+
+legacy_safe_remove() {
+  local path=$1 allow_legacy_ss_cfg=${2:-0}
+  [[ -e $path || -L $path ]] || return 0
+  if [[ -L $path || -f $path ]]; then
+    if ! legacy_path_allowed_for_deletion "$path" file "$allow_legacy_ss_cfg"; then
+      note "跳过受保护或非白名单路径: ${path}"
+      return 1
+    fi
+    rm -f -- "$path" || return 1
+  elif [[ -d $path ]]; then
+    if ! legacy_path_allowed_for_deletion "$path" dir "$allow_legacy_ss_cfg"; then
+      note "跳过受保护或非白名单目录: ${path}"
+      return 1
+    fi
+    rm -rf -- "$path" || return 1
+  else
+    note "跳过非普通文件/目录路径: ${path}"
+    return 1
+  fi
+  if [[ -e $path || -L $path ]]; then
+    echo -e "${RED}删除路径后仍存在: ${path}${RESET}" >&2
+    return 1
+  fi
   return 0
 }
 
@@ -4056,6 +4607,7 @@ legacy_add_item() {
   LEGACY_CFGS+=("$8")
   LEGACY_PORTS+=("$9")
   LEGACY_STATES+=("${10}")
+  LEGACY_NOTES+=("${11:-}")
 }
 
 legacy_pipe_append_unique() {
@@ -4086,13 +4638,17 @@ legacy_cfg_covered() {
 
 legacy_scan_entry() {
   local id=$1 cat=$2 name=$3 unit_pats=$4 pkg_list=$5 bin_paths=$6 cfg_paths=$7
-  local found_units="" seen_units=" " found_pkgs="" found_bins="" found_cfgs=""
+  local found_units="" seen_units=" " found_pkgs="" found_bins="" found_cfgs="" found_notes="" port_scan_cfgs=""
   local dir pat f u pkg rel_b full_b rel_c full_c
+  local unit_pat_arr=()
+  read -r -a unit_pat_arr <<< "$unit_pats"
+
   local prev_nullglob
   prev_nullglob=$(shopt -p nullglob || true)
   shopt -s nullglob
 
-  for pat in $unit_pats; do
+  for pat in "${unit_pat_arr[@]}"; do
+    [[ -n $pat && $pat != */* ]] || continue
     for dir in \
       "$(legacy_path "/etc/systemd/system")" \
       "$(legacy_path "/etc/systemd/system/multi-user.target.wants")" \
@@ -4121,7 +4677,7 @@ legacy_scan_entry() {
   for rel_b in $bin_paths; do
     full_b=$(legacy_path "$rel_b")
     if [[ -e $full_b || -L $full_b ]]; then
-      if legacy_path_safe_to_delete "$full_b"; then
+      if legacy_path_allowed_for_deletion "$full_b" file; then
         found_bins=$(legacy_pipe_append_unique "$found_bins" "$full_b")
       fi
     fi
@@ -4130,13 +4686,16 @@ legacy_scan_entry() {
   for rel_c in $cfg_paths; do
     full_c=$(legacy_path "$rel_c")
     if [[ -e $full_c || -L $full_c ]]; then
-      if legacy_path_safe_to_delete "$full_c"; then
+      local ckind="file"
+      [[ ! -L $full_c && -d $full_c ]] && ckind="dir"
+      if legacy_path_allowed_for_deletion "$full_c" "$ckind"; then
         found_cfgs=$(legacy_pipe_append_unique "$found_cfgs" "$full_c")
+        port_scan_cfgs=$(legacy_pipe_append_unique "$port_scan_cfgs" "$full_c")
       fi
     fi
   done
 
-  # 从发现的 systemd ExecStart 提取额外的安全二进制与配置路径
+  # 从发现的 systemd ExecStart 提取额外路径：仅白名单路径纳入删除，未知路径仅作信息提示
   local ufile exec_line exec_bin exec_cfg
   for u in $found_units; do
     ufile=$(legacy_unit_file_path "$u" || true)
@@ -4147,17 +4706,27 @@ legacy_scan_entry() {
     if [[ $exec_bin == /* ]]; then
       local full_eb
       full_eb=$(legacy_path "$exec_bin")
-      if [[ -e $full_eb || -L $full_eb ]] && legacy_path_safe_to_delete "$full_eb"; then
-        found_bins=$(legacy_pipe_append_unique "$found_bins" "$full_eb")
+      if [[ -e $full_eb || -L $full_eb ]]; then
+        if legacy_path_allowed_for_deletion "$full_eb" file; then
+          found_bins=$(legacy_pipe_append_unique "$found_bins" "$full_eb")
+        elif [[ $full_eb != "$(legacy_path "/usr/bin/env")" ]]; then
+          found_notes=$(legacy_pipe_append_unique "$found_notes" "ExecStart二进制(未自动删除): ${full_eb}")
+        fi
       fi
     fi
     exec_cfg=$(printf '%s\n' "$exec_line" | sed -nE 's/.*[[:space:]](-c|--config|-config)[[:space:]]+([^[:space:]]+).*/\2/p' | head -n1 || true)
     if [[ $exec_cfg == /* ]]; then
-      local full_ec
+      local full_ec eckind="file"
       full_ec=$(legacy_path "$exec_cfg")
-      if [[ -e $full_ec || -L $full_ec ]] && legacy_path_safe_to_delete "$full_ec"; then
-        if ! legacy_cfg_covered "$found_cfgs" "$full_ec"; then
-          found_cfgs=$(legacy_pipe_append_unique "$found_cfgs" "$full_ec")
+      if [[ -e $full_ec || -L $full_ec ]]; then
+        [[ ! -L $full_ec && -d $full_ec ]] && eckind="dir"
+        port_scan_cfgs=$(legacy_pipe_append_unique "$port_scan_cfgs" "$full_ec")
+        if legacy_path_allowed_for_deletion "$full_ec" "$eckind"; then
+          if ! legacy_cfg_covered "$found_cfgs" "$full_ec"; then
+            found_cfgs=$(legacy_pipe_append_unique "$found_cfgs" "$full_ec")
+          fi
+        elif ! legacy_cfg_covered "$found_cfgs" "$full_ec"; then
+          found_notes=$(legacy_pipe_append_unique "$found_notes" "ExecStart配置(未自动删除): ${full_ec}")
         fi
       fi
     fi
@@ -4191,12 +4760,12 @@ legacy_scan_entry() {
   if (( active_any == 1 )); then
     ports=$(legacy_live_ports_for_unit "$found_units")
   fi
-  if [[ -z $ports && -n $found_cfgs ]]; then
-    ports=$(legacy_extract_ports_from_config "$found_cfgs")
+  if [[ -z $ports && -n $port_scan_cfgs ]]; then
+    ports=$(legacy_extract_ports_from_config "$port_scan_cfgs")
   fi
   [[ -n $ports ]] || ports="-"
 
-  legacy_add_item "$id" "$cat" "$name" "$src" "$found_units" "$found_pkgs" "$found_bins" "$found_cfgs" "$ports" "$state"
+  legacy_add_item "$id" "$cat" "$name" "$src" "$found_units" "$found_pkgs" "$found_bins" "$found_cfgs" "$ports" "$state" "$found_notes"
 }
 
 scan_legacy_protocols() {
@@ -4208,6 +4777,7 @@ scan_legacy_protocols() {
   LEGACY_PKGS=()
   LEGACY_BINS=()
   LEGACY_CFGS=()
+  LEGACY_NOTES=()
   LEGACY_PORTS=()
   LEGACY_STATES=()
 
@@ -4226,14 +4796,12 @@ scan_legacy_protocols() {
 
   # 检测早期非本脚本（或 glibc 版）ss-rust 二进制残留
   if ! proto_installed ss; then
-    local leg_bin leg_bak leg_ufile="" leg_exec="" leg_units="" leg_bins="" leg_cfgs="" leg_state="残留文件" leg_src="文件残留" leg_ports="-"
+    local leg_bin leg_bak leg_ufile="" leg_exec="" leg_units="" leg_bins="" leg_cfgs="" leg_notes="" leg_port_cfgs="" leg_state="残留文件" leg_src="文件残留" leg_ports="-"
     leg_bin=$(legacy_path "/usr/local/bin/ss-rust")
     leg_bak=$(legacy_path "/usr/local/bin/ss-rust.glibc-bak")
     if [[ -e $leg_bin || -L $leg_bin ]]; then
-      local link_target=""
-      [[ -L $leg_bin ]] && link_target=$(readlink -f "$leg_bin" 2>/dev/null || true)
-      if [[ ! -L $leg_bin || ( $link_target != "$SS_BIN_SVC" && $link_target != "$(legacy_path "/usr/local/bin/ssservice")" ) ]]; then
-        legacy_path_safe_to_delete "$leg_bin" && leg_bins=$(legacy_pipe_append_unique "$leg_bins" "$leg_bin")
+      if legacy_path_allowed_for_deletion "$leg_bin" file; then
+        leg_bins=$(legacy_pipe_append_unique "$leg_bins" "$leg_bin")
       fi
     fi
     if legacy_unit_exists "$SS_UNIT_NAME"; then
@@ -4253,7 +4821,7 @@ scan_legacy_protocols() {
       fi
     fi
     if [[ -n $leg_units || -n $leg_bins ]]; then
-      if [[ -e $leg_bak ]] && legacy_path_safe_to_delete "$leg_bak"; then
+      if [[ -e $leg_bak ]] && legacy_path_allowed_for_deletion "$leg_bak" file; then
         leg_bins=$(legacy_pipe_append_unique "$leg_bins" "$leg_bak")
       fi
       local leg_cfg_cand leg_exec_cfg=""
@@ -4262,22 +4830,35 @@ scan_legacy_protocols() {
           leg_exec_cfg=$(printf '%s\n' "$leg_exec" | sed -nE 's/.*[[:space:]](-c|--config|-config)[[:space:]]+([^[:space:]]+).*/\2/p' | head -n1 || true)
           if [[ $leg_exec_cfg == /* ]]; then
             leg_cfg_cand=$(legacy_path "$leg_exec_cfg")
-            [[ -e $leg_cfg_cand ]] && legacy_path_safe_to_delete "$leg_cfg_cand" 1 && leg_cfgs=$(legacy_pipe_append_unique "$leg_cfgs" "$leg_cfg_cand")
+            if [[ -e $leg_cfg_cand ]]; then
+              leg_port_cfgs=$(legacy_pipe_append_unique "$leg_port_cfgs" "$leg_cfg_cand")
+              if legacy_path_allowed_for_deletion "$leg_cfg_cand" file 1; then
+                leg_cfgs=$(legacy_pipe_append_unique "$leg_cfgs" "$leg_cfg_cand")
+              else
+                leg_notes=$(legacy_pipe_append_unique "$leg_notes" "ExecStart配置(未自动删除): ${leg_cfg_cand}")
+              fi
+            fi
           fi
         fi
         leg_cfg_cand=$(legacy_path "/etc/ss-rust/config.json")
-        [[ -e $leg_cfg_cand ]] && legacy_path_safe_to_delete "$leg_cfg_cand" 1 && leg_cfgs=$(legacy_pipe_append_unique "$leg_cfgs" "$leg_cfg_cand")
+        if [[ -e $leg_cfg_cand ]] && legacy_path_allowed_for_deletion "$leg_cfg_cand" file 1; then
+          leg_cfgs=$(legacy_pipe_append_unique "$leg_cfgs" "$leg_cfg_cand")
+          leg_port_cfgs=$(legacy_pipe_append_unique "$leg_port_cfgs" "$leg_cfg_cand")
+        fi
       fi
       leg_cfg_cand=$(legacy_path "/etc/ss-rust.json")
-      [[ -e $leg_cfg_cand ]] && legacy_path_safe_to_delete "$leg_cfg_cand" 1 && leg_cfgs=$(legacy_pipe_append_unique "$leg_cfgs" "$leg_cfg_cand")
+      if [[ -e $leg_cfg_cand ]] && legacy_path_allowed_for_deletion "$leg_cfg_cand" file 1; then
+        leg_cfgs=$(legacy_pipe_append_unique "$leg_cfgs" "$leg_cfg_cand")
+        leg_port_cfgs=$(legacy_pipe_append_unique "$leg_port_cfgs" "$leg_cfg_cand")
+      fi
       if [[ $leg_state == "运行中" ]]; then
         leg_ports=$(legacy_live_ports_for_unit "$leg_units")
       fi
-      if [[ -z $leg_ports || $leg_ports == "-" ]] && [[ -n $leg_cfgs ]]; then
-        leg_ports=$(legacy_extract_ports_from_config "$leg_cfgs")
+      if [[ -z $leg_ports || $leg_ports == "-" ]] && [[ -n $leg_port_cfgs ]]; then
+        leg_ports=$(legacy_extract_ports_from_config "$leg_port_cfgs")
       fi
       [[ -n $leg_ports ]] || leg_ports="-"
-      legacy_add_item "ss-rust-legacy" "ss" "旧版 ss-rust (非本脚本管理)" "$leg_src" "$leg_units" "" "$leg_bins" "$leg_cfgs" "$leg_ports" "$leg_state"
+      legacy_add_item "ss-rust-legacy" "ss" "旧版 ss-rust (非本脚本管理)" "$leg_src" "$leg_units" "" "$leg_bins" "$leg_cfgs" "$leg_ports" "$leg_state" "$leg_notes"
     fi
   fi
 
@@ -4490,12 +5071,13 @@ print_legacy_inventory() {
     [[ -n ${LEGACY_PKGS[$i]} ]] && echo "      apt包   : ${LEGACY_PKGS[$i]}"
     [[ -n ${LEGACY_BINS[$i]} ]] && echo "      二进制  : ${LEGACY_BINS[$i]//|/, }"
     [[ -n ${LEGACY_CFGS[$i]} ]] && echo "      配置路径: ${LEGACY_CFGS[$i]//|/, }"
+    [[ -n ${LEGACY_NOTES[$i]:-} ]] && echo "      附注    : ${LEGACY_NOTES[$i]//|/, }"
   done
   echo "————————————————————————————————————————————————————————————————————————————" && echo
 }
 
 uninstall_legacy_index() {
-  local idx=$1 u pkg path allow_legacy_ss=0
+  local idx=$1 u pkg path allow_legacy_ss=0 had_err=0 stop_err=0
   local units=${LEGACY_UNITS[$idx]}
   local pkgs=${LEGACY_PKGS[$idx]}
   local bins=${LEGACY_BINS[$idx]}
@@ -4513,8 +5095,15 @@ uninstall_legacy_index() {
     fi
     if [[ -z $LEGACY_ROOT && $SKIP_SYSTEMD != "1" ]]; then
       systemctl stop "$u" >/dev/null 2>&1 || true
-      systemctl disable "$u" >/dev/null 2>&1 || true
-      systemctl reset-failed "$u" >/dev/null 2>&1 || true
+      if legacy_unit_active "$u"; then
+        systemctl kill "$u" >/dev/null 2>&1 || true
+        sleep 0.5
+      fi
+      if legacy_unit_active "$u"; then
+        echo -e "${RED}停止 systemd 服务失败 (仍在运行): ${u}${RESET}" >&2
+        stop_err=1
+        had_err=1
+      fi
       if [[ $u =~ ^wg-quick@(.+)\.service$ ]]; then
         local wg_if=${BASH_REMATCH[1]}
         if [[ $wg_if != "$WG_IFACE" ]]; then
@@ -4523,36 +5112,62 @@ uninstall_legacy_index() {
         fi
       fi
     fi
+  done
+
+  if (( stop_err != 0 )); then
+    echo -e "${RED}组件 ${LEGACY_NAMES[$idx]} (${LEGACY_IDS[$idx]}) 有服务仍在运行，已中止删除单元/包/二进制与配置，请先手动停止相关进程.${RESET}" >&2
+    return 1
+  fi
+
+  for u in $units; do
+    if legacy_is_managed_unit "$u"; then
+      if ! { (( allow_legacy_ss == 1 )) && [[ $u == "$SS_UNIT_NAME" ]]; }; then
+        continue
+      fi
+    fi
+    if [[ -z $LEGACY_ROOT && $SKIP_SYSTEMD != "1" ]]; then
+      systemctl disable "$u" >/dev/null 2>&1 || true
+      systemctl reset-failed "$u" >/dev/null 2>&1 || true
+    fi
     local uf1 uf2
     uf1=$(legacy_path "/etc/systemd/system/${u}")
     uf2=$(legacy_path "/etc/systemd/system/multi-user.target.wants/${u}")
-    legacy_path_safe_to_delete "$uf1" && rm -f -- "$uf1"
-    legacy_path_safe_to_delete "$uf2" && rm -f -- "$uf2"
+    legacy_safe_remove "$uf1" "$allow_legacy_ss" || had_err=1
+    legacy_safe_remove "$uf2" "$allow_legacy_ss" || had_err=1
   done
 
   if [[ -z $LEGACY_ROOT && $SKIP_SYSTEMD != "1" && $EUID -eq 0 ]] && command -v apt-get >/dev/null 2>&1; then
     for pkg in $pkgs; do
-      DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq "$pkg" >/dev/null 2>&1 \
-        || note "apt-get purge ${pkg} 未完全成功，请手动检查。"
+      if ! DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq "$pkg" >/dev/null 2>&1; then
+        echo -e "${RED}apt-get purge ${pkg} 失败.${RESET}" >&2
+        had_err=1
+      fi
     done
   fi
+
+  for u in $units; do
+    if legacy_is_managed_unit "$u"; then
+      if ! { (( allow_legacy_ss == 1 )) && [[ $u == "$SS_UNIT_NAME" ]]; }; then
+        continue
+      fi
+    fi
+    local vendor_u1 vendor_u2
+    vendor_u1=$(legacy_path "/lib/systemd/system/${u}")
+    vendor_u2=$(legacy_path "/usr/lib/systemd/system/${u}")
+    if [[ -e $vendor_u1 || -L $vendor_u1 || -e $vendor_u2 || -L $vendor_u2 ]]; then
+      echo -e "${RED}残留发行版/vendor systemd 单元未能自动移除: ${u}${RESET}" >&2
+      had_err=1
+    fi
+  done
 
   local IFS='|'
   for path in $bins; do
     [[ -n $path ]] || continue
-    if legacy_path_safe_to_delete "$path"; then
-      rm -rf -- "$path"
-    else
-      note "跳过受保护路径: ${path}"
-    fi
+    legacy_safe_remove "$path" "$allow_legacy_ss" || had_err=1
   done
   for path in $cfgs; do
     [[ -n $path ]] || continue
-    if legacy_path_safe_to_delete "$path" "$allow_legacy_ss"; then
-      rm -rf -- "$path"
-    else
-      note "跳过受保护路径: ${path}"
-    fi
+    legacy_safe_remove "$path" "$allow_legacy_ss" || had_err=1
   done
   unset IFS
 
@@ -4565,11 +5180,16 @@ uninstall_legacy_index() {
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
 
-  info "已卸载第三方/旧版组件: ${LEGACY_NAMES[$idx]} (${LEGACY_IDS[$idx]})"
+  if (( had_err == 0 )); then
+    info "已卸载第三方/旧版组件: ${LEGACY_NAMES[$idx]} (${LEGACY_IDS[$idx]})"
+    return 0
+  fi
+  echo -e "${RED}组件 ${LEGACY_NAMES[$idx]} (${LEGACY_IDS[$idx]}) 未完全卸载，请检查上方残留提示.${RESET}" >&2
+  return 1
 }
 
 confirm_and_uninstall_legacy_indices() {
-  local indices=("$@") idx confirm_ans=""
+  local indices=("$@") idx confirm_ans="" had_fail=0
   (( ${#indices[@]} > 0 )) || return 0
   echo && hr
   echo -e "$(yn "以下第三方/旧版组件将被停止并彻底删除：")"
@@ -4579,14 +5199,15 @@ confirm_and_uninstall_legacy_indices() {
     [[ -n ${LEGACY_PKGS[$idx]} ]] && echo "     apt purge 包  : ${LEGACY_PKGS[$idx]}"
     [[ -n ${LEGACY_BINS[$idx]} ]] && echo "     删除二进制    : ${LEGACY_BINS[$idx]//|/, }"
     [[ -n ${LEGACY_CFGS[$idx]} ]] && echo "     删除配置/目录 : ${LEGACY_CFGS[$idx]//|/, }"
+    [[ -n ${LEGACY_NOTES[$idx]:-} ]] && echo "     附注(不删)    : ${LEGACY_NOTES[$idx]//|/, }"
   done
   hr
   read -r -e -p "确认彻底卸载以上 ${#indices[@]} 项？请输入 yes 确认 (默认取消)：" confirm_ans
   if [[ $confirm_ans == "yes" || $confirm_ans == "YES" ]]; then
     for idx in "${indices[@]}"; do
-      uninstall_legacy_index "$idx"
+      uninstall_legacy_index "$idx" || had_fail=1
     done
-    return 0
+    return "$had_fail"
   fi
   echo "已取消卸载。"
   return 0
@@ -4669,10 +5290,11 @@ cli_clean_legacy() {
   fi
 
   if (( yes_flag == 1 )); then
+    local had_fail=0
     for i in "${matched[@]}"; do
-      uninstall_legacy_index "$i"
+      uninstall_legacy_index "$i" || had_fail=1
     done
-    return 0
+    return "$had_fail"
   fi
 
   if [[ -t 0 ]]; then
