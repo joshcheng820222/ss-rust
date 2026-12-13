@@ -25,8 +25,8 @@ SS_API_URL = "https://api.github.com/repos/shadowsocks/shadowsocks-rust/releases
 SINGBOX_API_URL = "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
 ANYTLS_GO_API_URL = "https://api.github.com/repos/anytls/anytls-go/releases/latest"
 
-STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+STABLE_TAG_RE = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$", re.ASCII)
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 ALLOWED_FALLBACK_KEYS = {
     "SS_FALLBACK_VER",
     "SINGBOX_FALLBACK_VER",
@@ -571,10 +571,11 @@ def check_snell(cur_v6: str, cur_v5: str, latest_known_major: int) -> dict[str, 
 
     def resolve_major(major: int, fallback: str) -> tuple[str, bool]:
         url_matches = re.findall(
-            rf"https://dl\.nssurge\.com/snell/snell-server-(v{major}\.\d+\.\d+)-linux-",
+            rf"https://dl\.nssurge\.com/snell/snell-server-(v{major}\.[0-9]+\.[0-9]+)-linux-",
             html,
+            flags=re.ASCII,
         )
-        text_matches = re.findall(rf"\b(v{major}\.\d+\.\d+)\b", html)
+        text_matches = re.findall(rf"\b(v{major}\.[0-9]+\.[0-9]+)\b", html, flags=re.ASCII)
         combined = {
             c
             for c in url_matches + text_matches + [fallback]
@@ -596,7 +597,7 @@ def check_snell(cur_v6: str, cur_v5: str, latest_known_major: int) -> dict[str, 
     higher_cands = sorted(
         {
             c
-            for c in re.findall(r"https://dl\.nssurge\.com/snell/snell-server-(v\d+\.\d+\.\d+)-linux-", html)
+            for c in re.findall(r"https://dl\.nssurge\.com/snell/snell-server-(v[0-9]+\.[0-9]+\.[0-9]+)-linux-", html, flags=re.ASCII)
             if parse_stable_semver(c) is not None
         },
         key=lambda v: parse_stable_semver(v) or (0, 0, 0),
@@ -735,9 +736,9 @@ def apply_updates_to_files(repo_root: Path, updates: list[dict[str, Any]]) -> li
             if old_l != new_l:
                 k_name = new_l.split("=", 1)[0]
                 if k_name in ALLOWED_FALLBACK_KEYS:
-                    ok_line = bool(re.fullmatch(r'[A-Z0-9_]+="v\d+\.\d+\.\d+"', new_l))
+                    ok_line = bool(re.fullmatch(r'[A-Z0-9_]+="v[0-9]+\.[0-9]+\.[0-9]+"', new_l, flags=re.ASCII))
                 elif k_name in ALLOWED_SHA256_DIFF_KEYS:
-                    ok_line = bool(re.fullmatch(r'[A-Z0-9_]+="[0-9a-f]{64}"', new_l))
+                    ok_line = bool(re.fullmatch(r'[A-Z0-9_]+="[0-9a-f]{64}"', new_l, flags=re.ASCII))
                 else:
                     ok_line = False
                 if not ok_line:

@@ -136,8 +136,8 @@ note() { printf '%b\n' "${YELLOW}$1${RESET}"; }
 
 # ---------- 基础工具函数 ----------
 ensure_cfgdir() {
-  install -d -m 0700 "$CFGDIR"
-  chmod 0700 "$CFGDIR"
+  install -d -m 0700 "$CFGDIR" || return 1
+  chmod 0700 "$CFGDIR" || return 1
 }
 
 ensure_bindir() {
@@ -145,13 +145,25 @@ ensure_bindir() {
 }
 
 write_secret_file() {
-  local target=$1
-  ensure_cfgdir
-  (
+  local target=$1 target_dir tmp
+  ensure_cfgdir || return 1
+  target_dir=$(dirname -- "$target")
+  if [[ ! -d $target_dir ]]; then
+    mkdir -p "$target_dir" || return 1
+  fi
+  tmp=$(mktemp "${target_dir}/.secret.tmp.XXXXXX") || return 1
+  if ! (
     umask 077
-    cat > "$target"
-  )
-  chmod 0600 "$target"
+    cat > "$tmp"
+  ); then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! chmod 0600 "$tmp" || ! mv -f "$tmp" "$target"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  return 0
 }
 
 ensure_wg_dirs() {
@@ -185,6 +197,30 @@ normalize_ver() {
   fi
 }
 
+_dec_cmp() {
+  local x=$1 y=$2
+  x=${x#"${x%%[!0]*}"}
+  [[ -z $x ]] && x="0"
+  y=${y#"${y%%[!0]*}"}
+  [[ -z $y ]] && y="0"
+  if [[ $x == "$y" ]]; then
+    printf 'eq'
+    return 0
+  fi
+  if (( ${#x} < ${#y} )); then
+    printf 'lt'
+    return 0
+  elif (( ${#x} > ${#y} )); then
+    printf 'gt'
+    return 0
+  fi
+  if (LC_ALL=C; [[ $x < $y ]]); then
+    printf 'lt'
+  else
+    printf 'gt'
+  fi
+}
+
 ver_cmp() {
   local a=${1#v} b=${2#v}
   a=${a%%+*}
@@ -205,18 +241,16 @@ ver_cmp() {
   local IFS='.'
   read -r -a ca <<< "$core_a"
   read -r -a cb <<< "$core_b"
-  local max_c=${#ca[@]} i sa sb
+  local max_c=${#ca[@]} i sa sb d_res
   (( ${#cb[@]} > max_c )) && max_c=${#cb[@]}
   for ((i = 0; i < max_c; i++)); do
     sa=${ca[$i]:-0}
     sb=${cb[$i]:-0}
     [[ $sa == "$sb" ]] && continue
     if [[ $sa =~ ^[0-9]+$ && $sb =~ ^[0-9]+$ ]]; then
-      if (( 10#$sa < 10#$sb )); then
-        printf 'lt'
-        return 0
-      elif (( 10#$sa > 10#$sb )); then
-        printf 'gt'
+      d_res=$(_dec_cmp "$sa" "$sb")
+      if [[ $d_res != "eq" ]]; then
+        printf '%s' "$d_res"
         return 0
       fi
     else
@@ -252,11 +286,9 @@ ver_cmp() {
     ib=${pb[$i]}
     [[ $ia == "$ib" ]] && continue
     if [[ $ia =~ ^[0-9]+$ && $ib =~ ^[0-9]+$ ]]; then
-      if (( 10#$ia < 10#$ib )); then
-        printf 'lt'
-        return 0
-      elif (( 10#$ia > 10#$ib )); then
-        printf 'gt'
+      d_res=$(_dec_cmp "$ia" "$ib")
+      if [[ $d_res != "eq" ]]; then
+        printf '%s' "$d_res"
         return 0
       fi
     elif [[ $ia =~ ^[0-9]+$ ]]; then
@@ -3489,6 +3521,12 @@ update_snell_component() {
       if ! cp -pf "$meta_bak" "$meta_rb_tmp" || ! mv -f "$meta_rb_tmp" "$SNELL_META"; then
         rm -f "$meta_rb_tmp"
         rb_ok=0
+      elif ! cmp -s "$meta_bak" "$SNELL_META"; then
+        rb_ok=0
+      fi
+    elif [[ -e $SNELL_META || -L $SNELL_META ]]; then
+      if ! rm -f "$SNELL_META" || [[ -e $SNELL_META || -L $SNELL_META ]]; then
+        rb_ok=0
       fi
     fi
     if [[ $SKIP_SYSTEMD != "1" ]] && (( was_run == 1 )); then
@@ -5365,27 +5403,28 @@ uninstall_legacy_index() {
     if [[ -z $LEGACY_ROOT && $SKIP_SYSTEMD != "1" ]]; then
       local stop_rc=0 wait_i st_now load_st=""
       systemctl stop "$u" >/dev/null 2>&1 || stop_rc=$?
-      for ((wait_i = 0; wait_i < 3; wait_i++)); do
-        if legacy_unit_confirmed_stopped "$u"; then
-          break
-        fi
-        st_now=$(legacy_unit_state "$u" || true)
-        [[ $st_now == "deactivating" || $st_now == "activating" || $st_now == "reloading" ]] || break
-        sleep 0.5
-      done
-      if ! legacy_unit_confirmed_stopped "$u"; then
-        systemctl kill "$u" >/dev/null 2>&1 || true
-        sleep 0.5
-      fi
       if (( stop_rc != 0 )); then
         if ! load_st=$(systemctl show -p LoadState --value "$u" 2>/dev/null); then
           echo -e "${RED}无法确认 systemd 服务状态: ${u}${RESET}" >&2
           stop_err=1
           had_err=1
-        elif [[ $load_st != "not-found" ]] && ! systemctl stop "$u" >/dev/null 2>&1; then
-          echo -e "${RED}停止 systemd 服务失败 (systemctl stop 失败): ${u}${RESET}" >&2
+        elif [[ $load_st != "not-found" ]]; then
+          echo -e "${RED}停止 systemd 服务失败 (systemctl stop 退出 ${stop_rc}，状态 ${load_st}): ${u}${RESET}" >&2
           stop_err=1
           had_err=1
+        fi
+      else
+        for ((wait_i = 0; wait_i < 3; wait_i++)); do
+          if legacy_unit_confirmed_stopped "$u"; then
+            break
+          fi
+          st_now=$(legacy_unit_state "$u" || true)
+          [[ $st_now == "deactivating" || $st_now == "activating" || $st_now == "reloading" ]] || break
+          sleep 0.5
+        done
+        if ! legacy_unit_confirmed_stopped "$u"; then
+          systemctl kill "$u" >/dev/null 2>&1 || true
+          sleep 0.5
         fi
       fi
       if ! legacy_unit_confirmed_stopped "$u"; then

@@ -69,9 +69,10 @@ jobs:
           ).splitlines()
           allowed = re.compile(
               r'^[+-](?:'
-              r'(?:SS_FALLBACK_VER|SINGBOX_FALLBACK_VER|SNELL_V6_FALLBACK_VER|SNELL_V5_FALLBACK_VER)="v\d+\.\d+\.\d+"'
+              r'(?:SS_FALLBACK_VER|SINGBOX_FALLBACK_VER|SNELL_V6_FALLBACK_VER|SNELL_V5_FALLBACK_VER)="v[0-9]+\.[0-9]+\.[0-9]+"'
               r'|(?:SINGBOX_FALLBACK_SHA256_AMD64|SINGBOX_FALLBACK_SHA256_ARM64)="[0-9a-f]{64}"'
-              r')$'
+              r')$',
+              re.ASCII,
           )
           in_hunk = False
           removed_keys, added_keys = [], []
@@ -106,9 +107,10 @@ jobs:
               text=True,
           ).splitlines()
           allowed_line = re.compile(
-              r'^[-+](?:- Downloads official .*shadowsocks-rust.*fallback `v\d+\.\d+\.\d+`'
-              r'|- Downloads official `SagerNet/sing-box` Linux release \(fallback `v\d+\.\d+\.\d+`'
-              r'|  - \*\*v[56]\*\* \(fallback `v\d+\.\d+\.\d+` (?:default|optional)\): `https://dl\.nssurge\.com/snell/snell-server-v\d+\.\d+\.\d+-linux-)'
+              r'^[-+](?:- Downloads official .*shadowsocks-rust.*fallback `v[0-9]+\.[0-9]+\.[0-9]+`'
+              r'|- Downloads official `SagerNet/sing-box` Linux release \(fallback `v[0-9]+\.[0-9]+\.[0-9]+`'
+              r'|  - \*\*v[56]\*\* \(fallback `v[0-9]+\.[0-9]+\.[0-9]+` (?:default|optional)\): `https://dl\.nssurge\.com/snell/snell-server-v[0-9]+\.[0-9]+\.[0-9]+-linux-)',
+              re.ASCII,
           )
           in_hunk = False
           removed, added = [], []
@@ -124,7 +126,7 @@ jobs:
                   continue
               if not line.startswith(('+', '-')) or not allowed_line.match(line):
                   raise SystemExit(f"Unexpected diff line in README.md: {line!r}")
-              norm = re.sub(r'v\d+\.\d+\.\d+', 'vX.Y.Z', line[1:])
+              norm = re.sub(r'v[0-9]+\.[0-9]+\.[0-9]+', 'vX.Y.Z', line[1:], flags=re.ASCII)
               if line.startswith('-'):
                   removed.append(norm)
               else:
