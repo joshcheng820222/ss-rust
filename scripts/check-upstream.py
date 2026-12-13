@@ -33,10 +33,12 @@ ALLOWED_FALLBACK_KEYS = {
     "SNELL_V6_FALLBACK_VER",
     "SNELL_V5_FALLBACK_VER",
 }
-ALLOWED_SCRIPT_DIFF_KEYS = ALLOWED_FALLBACK_KEYS | {
+ALLOWED_SHA256_DIFF_KEYS = {
     "SINGBOX_FALLBACK_SHA256_AMD64",
     "SINGBOX_FALLBACK_SHA256_ARM64",
 }
+ALLOWED_SCRIPT_DIFF_KEYS = ALLOWED_FALLBACK_KEYS | ALLOWED_SHA256_DIFF_KEYS
+REQUIRED_SMOKE_KEYS = frozenset({"tag", "go_arch", "ran", "passed", "sha256_verified", "archive_sha256", "details"})
 
 
 def parse_stable_semver(tag: str) -> tuple[int, int, int] | None:
@@ -69,25 +71,42 @@ def sanitize_single_line(text: Any, max_len: int = 300) -> str:
 def validate_smoke_report(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError("Smoke report must be a JSON object")
-    tag = str(data.get("tag") or "").strip()
-    if parse_stable_semver(tag) is None:
-        raise ValueError(f"Invalid or non-stable tag in smoke report: {tag!r}")
-    go_arch = str(data.get("go_arch") or "").strip()
-    if go_arch not in {"amd64", "arm64"}:
-        raise ValueError(f"Invalid go_arch in smoke report: {go_arch!r}")
+    keys = set(data.keys())
+    if keys != REQUIRED_SMOKE_KEYS:
+        extra = sorted(keys - REQUIRED_SMOKE_KEYS)
+        missing = sorted(REQUIRED_SMOKE_KEYS - keys)
+        raise ValueError(f"Invalid smoke report keys (missing={missing}, extra={extra})")
+    for skey in ("tag", "go_arch", "archive_sha256", "details"):
+        if type(data.get(skey)) is not str:
+            raise ValueError(f"Field {skey!r} in smoke report must be a string")
     for bkey in ("ran", "passed", "sha256_verified"):
         if type(data.get(bkey)) is not bool:
             raise ValueError(f"Field {bkey!r} in smoke report must be a boolean")
-    archive_sha256 = str(data.get("archive_sha256") or "").strip().lower()
-    if archive_sha256:
-        archive_sha256 = validate_sha256(archive_sha256)
-    details = sanitize_single_line(data.get("details") or "", 300)
+
+    tag = data["tag"]
+    go_arch = data["go_arch"]
+    archive_sha256 = data["archive_sha256"]
+    ran = data["ran"]
+    passed = data["passed"]
+    sha256_verified = data["sha256_verified"]
+
+    if go_arch not in {"amd64", "arm64"}:
+        raise ValueError(f"Invalid go_arch in smoke report: {go_arch!r}")
+    if archive_sha256 and not SHA256_RE.fullmatch(archive_sha256):
+        raise ValueError(f"Invalid archive_sha256 in smoke report: {archive_sha256!r}")
+    if ran or passed or sha256_verified or archive_sha256:
+        if not STABLE_TAG_RE.fullmatch(tag):
+            raise ValueError(f"Invalid or non-stable tag in smoke report: {tag!r}")
+    elif tag and not STABLE_TAG_RE.fullmatch(tag):
+        raise ValueError(f"Invalid or non-stable tag in smoke report: {tag!r}")
+
+    details = sanitize_single_line(data["details"], 300)
     return {
         "tag": tag,
         "go_arch": go_arch,
-        "ran": data["ran"],
-        "passed": data["passed"],
-        "sha256_verified": data["sha256_verified"],
+        "ran": ran,
+        "passed": passed,
+        "sha256_verified": sha256_verified,
         "archive_sha256": archive_sha256,
         "details": details,
     }
@@ -214,13 +233,16 @@ def check_shadowsocks(cur_ver: str, token: str) -> dict[str, Any]:
 
 
 def extract_single_tar_binary(tgz_path: Path, expected_member: str, dest_bin: Path) -> None:
-    expected_norm = expected_member.lstrip("./")
+    expected_norm = expected_member[2:] if expected_member.startswith("./") else expected_member
     with tarfile.open(tgz_path, "r:gz") as tf:
         for member in tf.getmembers():
-            raw_name = member.name.lstrip("./")
-            if raw_name.startswith("/") or ".." in Path(raw_name).parts:
-                raise RuntimeError(f"Unsafe tar member path: {member.name}")
-            if raw_name != expected_norm:
+            orig = member.name
+            if not orig or orig.startswith(("/", "\\")) or "\\" in orig or ".." in orig.split("/"):
+                raise RuntimeError(f"Unsafe tar member path: {orig}")
+            norm = orig[2:] if orig.startswith("./") else orig
+            if not norm or norm.startswith(("/", ".")) or "//" in norm or ".." in Path(norm).parts:
+                raise RuntimeError(f"Unsafe tar member path: {orig}")
+            if norm != expected_norm:
                 continue
             if member.issym() or member.islnk() or not member.isfile():
                 raise RuntimeError(f"Expected regular binary at {expected_norm}, found non-regular member")
@@ -631,31 +653,43 @@ def check_anytls_go(cur_ver: str, token: str) -> dict[str, Any]:
 
 
 def validate_update_entries(updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not isinstance(updates, list):
+        raise ValueError("updated_components must be a list")
     validated: list[dict[str, Any]] = []
     for item in updates:
-        key = str(item.get("key", ""))
-        if key not in ALLOWED_FALLBACK_KEYS:
+        if not isinstance(item, dict):
+            raise ValueError("Update entry must be an object")
+        key = item.get("key")
+        if type(key) is not str or key not in ALLOWED_FALLBACK_KEYS:
             raise ValueError(f"Disallowed update key in report: {key!r}")
-        to_ver = str(item.get("to", ""))
-        if parse_stable_semver(to_ver) is None:
+        to_ver = item.get("to")
+        if type(to_ver) is not str or not STABLE_TAG_RE.fullmatch(to_ver):
             raise ValueError(f"Refusing non-stable or unsafe target version for {key}: {to_ver!r}")
-        from_ver = str(item.get("from", ""))
-        if from_ver and parse_stable_semver(from_ver) is None:
+        from_ver = item.get("from", "")
+        if type(from_ver) is not str or (from_ver and not STABLE_TAG_RE.fullmatch(from_ver)):
             raise ValueError(f"Invalid source version for {key}: {from_ver!r}")
+        name_val = item.get("name", key)
+        url_val = item.get("url", "")
+        verif_val = item.get("verification", "")
+        for field_name, field_val in (("name", name_val), ("url", url_val), ("verification", verif_val)):
+            if type(field_val) is not str:
+                raise ValueError(f"Field {field_name!r} for {key} must be a string")
         entry: dict[str, Any] = {
             "key": key,
-            "name": str(item.get("name", key)),
+            "name": name_val,
             "from": from_ver,
             "to": to_ver,
-            "url": str(item.get("url", "")),
-            "verification": str(item.get("verification", "")),
+            "url": url_val,
+            "verification": verif_val,
         }
         if key == "SINGBOX_FALLBACK_VER":
             for sha_key in ("sha256_amd64", "sha256_arm64"):
-                raw_sha = str(item.get(sha_key, "") or "").strip()
-                if not raw_sha:
-                    raise ValueError(f"Missing required {sha_key} for {key}")
-                entry[sha_key] = validate_sha256(raw_sha)
+                raw_sha = item.get(sha_key)
+                if type(raw_sha) is not str or not raw_sha:
+                    raise ValueError(f"Missing or non-string {sha_key} for {key}")
+                if not SHA256_RE.fullmatch(raw_sha):
+                    raise ValueError(f"Invalid SHA-256 digest for {sha_key}: {raw_sha!r}")
+                entry[sha_key] = raw_sha
         validated.append(entry)
     return validated
 
@@ -700,9 +734,13 @@ def apply_updates_to_files(repo_root: Path, updates: list[dict[str, Any]]) -> li
         for old_l, new_l in zip(old_lines, new_lines):
             if old_l != new_l:
                 k_name = new_l.split("=", 1)[0]
-                if k_name not in ALLOWED_SCRIPT_DIFF_KEYS or not re.fullmatch(
-                    r'[A-Z0-9_]+="(?:v\d+\.\d+\.\d+|[0-9a-f]{64})"', new_l
-                ):
+                if k_name in ALLOWED_FALLBACK_KEYS:
+                    ok_line = bool(re.fullmatch(r'[A-Z0-9_]+="v\d+\.\d+\.\d+"', new_l))
+                elif k_name in ALLOWED_SHA256_DIFF_KEYS:
+                    ok_line = bool(re.fullmatch(r'[A-Z0-9_]+="[0-9a-f]{64}"', new_l))
+                else:
+                    ok_line = False
+                if not ok_line:
                     raise RuntimeError(f"Disallowed modification in ss-rust.sh line: {new_l!r}")
         sh_path.write_text(new_sh, encoding="utf-8")
         changed_files.append("ss-rust.sh")
@@ -883,6 +921,14 @@ def run_checks(
                         "archive_sha256": sr["archive_sha256"],
                         "details": sr["details"],
                     }
+            except FileNotFoundError:
+                sb_info["smoke_test"] = {
+                    "ran": False,
+                    "passed": False,
+                    "sha256_verified": False,
+                    "archive_sha256": "",
+                    "details": "Isolated smoke report artifact missing",
+                }
             except Exception as exc:
                 sb_info["smoke_test"] = {
                     "ran": False,
@@ -1041,24 +1087,39 @@ def run_checks(
 
 
 def run_smoke_only() -> dict[str, Any]:
-    rel = http_get_json(SINGBOX_API_URL, github_token="")
-    tag = (rel.get("tag_name") or "").strip()
-    if parse_stable_semver(tag) is None:
-        raise RuntimeError(f"Refusing non-stable sing-box tag in smoke-only mode: {tag!r}")
-    assets_by_name = {a.get("name", ""): a for a in rel.get("assets", [])}
     go_arch = host_go_arch()
-    smoke_res = run_singbox_smoke_test(tag, assets_by_name)
-    return validate_smoke_report(
-        {
-            "tag": tag,
-            "go_arch": go_arch,
-            "ran": smoke_res["ran"],
-            "passed": smoke_res["passed"],
-            "sha256_verified": smoke_res["sha256_verified"],
-            "archive_sha256": smoke_res.get("archive_sha256", ""),
-            "details": smoke_res["details"],
-        }
-    )
+    resolved_valid_tag = ""
+    try:
+        rel = http_get_json(SINGBOX_API_URL, github_token="")
+        tag = (rel.get("tag_name") or "").strip()
+        if parse_stable_semver(tag) is None:
+            raise RuntimeError(f"Refusing non-stable sing-box tag in smoke-only mode: {tag!r}")
+        resolved_valid_tag = tag
+        assets_by_name = {a.get("name", ""): a for a in rel.get("assets", [])}
+        smoke_res = run_singbox_smoke_test(tag, assets_by_name)
+        return validate_smoke_report(
+            {
+                "tag": tag,
+                "go_arch": go_arch,
+                "ran": smoke_res["ran"],
+                "passed": smoke_res["passed"],
+                "sha256_verified": smoke_res["sha256_verified"],
+                "archive_sha256": smoke_res.get("archive_sha256", ""),
+                "details": smoke_res["details"],
+            }
+        )
+    except Exception as exc:
+        return validate_smoke_report(
+            {
+                "tag": resolved_valid_tag,
+                "go_arch": go_arch,
+                "ran": False,
+                "passed": False,
+                "sha256_verified": False,
+                "archive_sha256": "",
+                "details": sanitize_single_line(f"Smoke check failed: {exc}", 300),
+            }
+        )
 
 
 def main() -> int:

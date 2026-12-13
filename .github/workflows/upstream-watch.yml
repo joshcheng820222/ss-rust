@@ -32,6 +32,7 @@ jobs:
 
   publish:
     needs: smoke
+    if: ${{ !cancelled() && (needs.smoke.result == 'success' || needs.smoke.result == 'failure') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -44,6 +45,7 @@ jobs:
           fetch-depth: 0
 
       - name: Download sing-box smoke verdict
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: singbox-smoke-report
@@ -66,13 +68,32 @@ jobs:
               text=True,
           ).splitlines()
           allowed = re.compile(
-              r'^[+-](SS_FALLBACK_VER|SINGBOX_FALLBACK_VER|SINGBOX_FALLBACK_SHA256_AMD64|SINGBOX_FALLBACK_SHA256_ARM64|SNELL_V6_FALLBACK_VER|SNELL_V5_FALLBACK_VER)="(?:v\d+\.\d+\.\d+|[0-9a-f]{64})"$'
+              r'^[+-](?:'
+              r'(?:SS_FALLBACK_VER|SINGBOX_FALLBACK_VER|SNELL_V6_FALLBACK_VER|SNELL_V5_FALLBACK_VER)="v\d+\.\d+\.\d+"'
+              r'|(?:SINGBOX_FALLBACK_SHA256_AMD64|SINGBOX_FALLBACK_SHA256_ARM64)="[0-9a-f]{64}"'
+              r')$'
           )
+          in_hunk = False
+          removed_keys, added_keys = [], []
           for line in diff_lines:
-              if line.startswith(('+++', '---', '@@', 'diff ', 'index ')):
+              if not in_hunk:
+                  if line.startswith('@@ '):
+                      in_hunk = True
+                      continue
+                  if line in ('diff --git a/ss-rust.sh b/ss-rust.sh', '--- a/ss-rust.sh', '+++ b/ss-rust.sh') or line.startswith('index '):
+                      continue
+                  raise SystemExit(f"Unexpected diff header in ss-rust.sh: {line!r}")
+              if line.startswith('@@ ') or line == r'\ No newline at end of file':
                   continue
-              if line.startswith(('+', '-')) and not allowed.fullmatch(line):
+              if not line.startswith(('+', '-')) or not allowed.fullmatch(line):
                   raise SystemExit(f"Unexpected diff line in ss-rust.sh: {line!r}")
+              k = line[1:].split('=', 1)[0]
+              if line.startswith('-'):
+                  removed_keys.append(k)
+              else:
+                  added_keys.append(k)
+          if not removed_keys or sorted(removed_keys) != sorted(added_keys) or len(removed_keys) != len(set(removed_keys)):
+              raise SystemExit(f"Unexpected key set mismatch in ss-rust.sh diff: {removed_keys!r} vs {added_keys!r}")
           PY
           fi
           if ! git diff --quiet -- README.md; then
@@ -89,20 +110,26 @@ jobs:
               r'|- Downloads official `SagerNet/sing-box` Linux release \(fallback `v\d+\.\d+\.\d+`'
               r'|  - \*\*v[56]\*\* \(fallback `v\d+\.\d+\.\d+` (?:default|optional)\): `https://dl\.nssurge\.com/snell/snell-server-v\d+\.\d+\.\d+-linux-)'
           )
+          in_hunk = False
           removed, added = [], []
           for line in diff_lines:
-              if line.startswith(('+++', '---', '@@', 'diff ', 'index ')):
+              if not in_hunk:
+                  if line.startswith('@@ '):
+                      in_hunk = True
+                      continue
+                  if line in ('diff --git a/README.md b/README.md', '--- a/README.md', '+++ b/README.md') or line.startswith('index '):
+                      continue
+                  raise SystemExit(f"Unexpected diff header in README.md: {line!r}")
+              if line.startswith('@@ ') or line == r'\ No newline at end of file':
                   continue
-              if not line.startswith(('+', '-')):
-                  continue
-              if not allowed_line.match(line):
+              if not line.startswith(('+', '-')) or not allowed_line.match(line):
                   raise SystemExit(f"Unexpected diff line in README.md: {line!r}")
               norm = re.sub(r'v\d+\.\d+\.\d+', 'vX.Y.Z', line[1:])
               if line.startswith('-'):
                   removed.append(norm)
               else:
                   added.append(norm)
-          if removed != added:
+          if not removed or removed != added:
               raise SystemExit("README.md diff altered non-version text")
           PY
           fi
