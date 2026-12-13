@@ -1431,7 +1431,7 @@ download_ss_binary() {
 ensure_ss_binary() {
   local force=${1:-0}
   if [[ $force != "1" && -x $SS_BIN_SVC ]]; then
-    ensure_ss_links
+    ensure_ss_links || return 1
     return 0
   fi
   download_ss_binary

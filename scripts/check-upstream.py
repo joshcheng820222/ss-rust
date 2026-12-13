@@ -144,7 +144,7 @@ def http_head_ok(url: str, timeout: int = 10) -> bool:
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return 200 <= getattr(resp, "status", 200) < 400
+            return getattr(resp, "status", None) == 200
     except Exception:
         return False
 
