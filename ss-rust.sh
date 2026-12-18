@@ -3,7 +3,7 @@
 # 基于 musl / 静态编译二进制，兼容各类 Debian / Ubuntu 发行版，无需高版本 glibc。
 set -euo pipefail
 
-SH_VER="2.3.0"
+SH_VER="2.3.1"
 SELF_URL="https://raw.githubusercontent.com/joshcheng820222/ss-rust/master/ss-rust.sh"
 
 # ---------- 可通过环境变量覆盖，便于沙箱化自动化测试 ----------
@@ -1429,8 +1429,8 @@ resolve_script_latest() {
     CACHED_SCRIPT_SOURCE="offline"
     return 0
   fi
-  local remote_ver=""
-  remote_ver=$(curl -fsSL --max-time "$UPSTREAM_TIMEOUT" "$SELF_URL" 2>/dev/null \
+  local remote_ver="" url="${SELF_URL}?t=$(date +%s)"
+  remote_ver=$(curl -fsSL -H 'Cache-Control: no-cache' --max-time "$UPSTREAM_TIMEOUT" "$url" 2>/dev/null \
     | sed -nE 's/^SH_VER="([^"]*)"[[:space:]]*$/\1/p' | head -n1 || true)
   if [[ $remote_ver =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
     CACHED_SCRIPT_LATEST="v${remote_ver#v}"
@@ -4845,7 +4845,8 @@ update_sh() {
   dest_dir=$(dirname -- "$0")
   [[ -w $dest_dir ]] || die "脚本所在目录不可写: ${dest_dir}"
   tmp=$(mktemp "${dest_dir}/.ss-rust.sh.new.XXXXXX") || die '创建临时文件失败.'
-  if ! curl -fsSL --retry 3 --max-time "$UPSTREAM_TIMEOUT" -o "$tmp" "$SELF_URL"; then
+  local fetch_url="${SELF_URL}?t=$(date +%s)"
+  if ! curl -fsSL -H 'Cache-Control: no-cache' --retry 3 --max-time "$UPSTREAM_TIMEOUT" -o "$tmp" "$fetch_url"; then
     rm -f "$tmp"
     die '脚本更新失败.'
   fi
