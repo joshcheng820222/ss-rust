@@ -1,4 +1,4 @@
-# ss-rust.sh (v2.2.1 Multi-Protocol Installer)
+# ss-rust.sh (v2.3.0 Multi-Protocol Installer)
 
 Production-oriented one-click installer and lifecycle manager for **6 isolated, coexisting proxy & VPN protocols** on Debian and Ubuntu (`x86_64` / `aarch64`), powered by musl / static binaries that work regardless of host `glibc` version (avoiding `GLIBC_2.38 not found` errors on Debian 12 and older systems).
 
@@ -17,8 +17,8 @@ Production-oriented one-click installer and lifecycle manager for **6 isolated, 
 
 - **6 Isolated Coexisting Services**: Deploy any single protocol, any subset, or all 6 side-by-side without disrupting one another. Each protocol has its own config file(s) and systemd unit.
 - **Dual-Engine WireGuard**: Probes native Linux kernel WireGuard + `iptables` NAT first (dedicated `wg-ssrust` interface, never colliding with `wg0`), and automatically falls back to userspace WireGuard via the static `sing-box` (`ss-rust-anytls`) binary when kernel modules or NAT tables are unavailable (e.g. restricted containers/VPS).
-- **Least-Privilege Permissions**: `/etc/ss-rust`, `/etc/ss-rust/wg`, `/etc/ss-rust/wg/peers`, `/etc/ss-rust/wg/clients`, and `/etc/wireguard` (when created by the script) use `0700` permissions, and every config, credential, key, metadata, and generated client `.conf` file is written with `0600`.
-- **Port Conflict Prevention**: Enforces port checks across all 5 managed configs AND active host TCP/UDP listeners (`ss`/`netstat`). Reconfiguring a protocol allows keeping its own currently assigned port while rejecting ports in use by other protocols or external processes.
+- **Least-Privilege Permissions**: `/etc/ss-rust`, `/etc/ss-rust/wg/{peers,clients}`, `/etc/ss-rust/openvpn/{pki,clients}`, and `/etc/wireguard` (when created by the script) use `0700` permissions, and every config, credential, key, certificate, metadata, and generated client `.conf`/`.ovpn` file is written with `0600`.
+- **Port Conflict Prevention**: Enforces port checks across all 6 managed configs AND active host TCP/UDP listeners (`ss`/`netstat`). Reconfiguring a protocol allows keeping its own currently assigned port while rejecting ports in use by other protocols or external processes.
 - **Automatic IPv6 Fallback**: Inspects `/proc/net/if_inet6`; on IPv4-only hosts, dual-stack listen addresses automatically fall back from `::` (or `0.0.0.0:<port>,[::]:<port>` / `::0:<port>`) to `0.0.0.0` (and WireGuard disables `fd42:66:66::/64` tunnel addressing) so services never fail to bind.
 - **Natural Server Tagging**: Generated URIs, Surge proxy lines, Clash YAML, and sing-box JSON snippets label nodes using the host's sanitized hostname (`uname -n`) instead of a hardcoded tag.
 - **Firewall & Verification**: Automatically opens required TCP/UDP ports in active `ufw` or `firewalld` and verifies systemd startup (single clean `enable` + `restart`) and socket binding (UDP listener check via `ss`/`netstat` with kernel `wg show` fallback for WireGuard, TCP/UDP check for other protocols).
@@ -37,15 +37,16 @@ chmod +x ss-rust.sh
 ```
 
 Interactive capabilities:
-- Live status banner showing install/running state, port, and cipher/version/SNI/backend & peer count for all 5 protocols, plus a third-party/legacy conflict indicator
-- Install any single protocol (`1`-`5`) or all 5 at once (`6`) — WireGuard wizard prompts for UDP port (default `51820`) and initial peer name (default `peer1`), and uses `MTU = 1280` automatically without prompting; interactive wizards also prompt to clean up conflicting legacy/third-party implementations of the same protocol before installing
-- Check upstream versions & update binaries transactionally with automatic rollback (`7`) — compares installed vs. latest versions across all protocols + `ss-rust.sh` itself, supports updating all or individual components (or `--force`) without losing configuration
-- Uninstall individually or all at once (`8`)
-- Start / stop / restart individually or all at once (`9`-`11`)
-- Modify port, credentials, cipher, TFO, Snell version (`v5`/`v6`), AnyTLS SNI/TLS cert mode, or WireGuard port / MTU (`1280`-`1500`) & peer management (`12`)
-- View full configuration & client share outputs (`13`) and active listener status (`14`)
-- Dedicated WireGuard multi-peer submenu (`15`): add peer, list peers & view `.conf`/QR code, revoke/delete peer, change port, change MTU
-- Detect & safely uninstall third-party or legacy proxy protocols (`16`): lists conflicting/other services, ports, binaries, configs, and `apt` packages with two-step confirmation
+- Live status banner showing install/running state, port, and cipher/version/SNI/backend & peer/client count for all 6 protocols, plus a third-party/legacy conflict indicator
+- Install any single protocol (`1`-`6`) or all 6 at once (`7`) — OpenVPN wizard prompts for port (default `1194`), transport protocol (`1. UDP` default or `2. TCP`), and initial client name (default `client1`); WireGuard wizard prompts for UDP port (default `51820`) and initial peer name (default `peer1`), and uses `MTU = 1280` automatically; interactive wizards also prompt to clean up conflicting legacy/third-party implementations of the same protocol before installing
+- Check upstream versions & update binaries transactionally with automatic rollback (`8`) — compares installed vs. latest versions across all protocols + `ss-rust.sh` itself, supports updating all or individual components (or `--force`) without losing configuration
+- Uninstall individually or all at once (`9`)
+- Start / stop / restart individually or all at once (`10`-`12`)
+- Modify port, credentials, cipher, TFO, Snell version (`v5`/`v6`), AnyTLS SNI/TLS cert mode, WireGuard port / MTU (`1280`-`1500`) & peer management, or OpenVPN port / TCP-UDP transport & client management (`13`)
+- View full configuration & client share outputs (`14`) and active listener status (`15`)
+- Dedicated WireGuard multi-peer submenu (`16`): add peer, list peers & view `.conf`/QR code, revoke/delete peer, change port, change MTU
+- Dedicated OpenVPN management submenu (`17`): add client, list clients & view `.ovpn`, revoke/delete client (updates CRL), change port, switch TCP/UDP transport (automatically regenerates all `.ovpn` profiles)
+- Detect & safely uninstall third-party or legacy proxy protocols (`18`): lists conflicting/other services, ports, binaries, configs, and `apt` packages with two-step confirmation
 
 ### Non-Interactive One-Click CLI
 
@@ -84,17 +85,22 @@ Interactive capabilities:
 ./ss-rust.sh wg-list           # table of all peers (IPv4, IPv6, PublicKey, .conf path)
 ./ss-rust.sh wg-del iphone     # revokes peer (cannot delete the last remaining peer)
 
-# OpenVPN (default 1194/udp, initial client "client1"; alias "ovpn"):
-# ./ss-rust.sh openvpn [port] [client_name] [udp|tcp]
+# OpenVPN (default 1194/udp, initial client "client1"; alias "ovpn"; udp/tcp case-insensitive):
+# ./ss-rust.sh openvpn [port] [client_name] [udp|tcp] [--proto udp|tcp]
 ./ss-rust.sh openvpn
+./ss-rust.sh openvpn tcp            # default/auto port, TCP transport
+./ss-rust.sh openvpn 443 tcp        # port 443, TCP transport (no client_name needed)
 ./ss-rust.sh openvpn 1194 laptop
 ./ss-rust.sh ovpn 443 phone tcp
+./ss-rust.sh ovpn --proto tcp 443 phone
 
-# OpenVPN multi-client management
-./ss-rust.sh ovpn-add          # auto-names client2, client3, ... and prints inline .ovpn
-./ss-rust.sh ovpn-add ipad     # adds named client "ipad"
-./ss-rust.sh ovpn-list         # table of all clients and .ovpn paths
-./ss-rust.sh ovpn-del ipad     # revokes certificate (updates CRL) and removes client
+# OpenVPN transport switch & multi-client management
+./ss-rust.sh ovpn-proto tcp         # switch installed OpenVPN to TCP and sync all .ovpn files
+./ss-rust.sh ovpn-proto udp         # switch installed OpenVPN back to UDP and sync all .ovpn files
+./ss-rust.sh ovpn-add               # auto-names client2, client3, ... and prints inline .ovpn
+./ss-rust.sh ovpn-add ipad          # adds named client "ipad"
+./ss-rust.sh ovpn-list              # table of all clients and .ovpn paths
+./ss-rust.sh ovpn-del ipad          # revokes certificate (updates CRL) and removes client
 
 # Inspect, update & manage
 ./ss-rust.sh view [ss|socks|snell|anytls|wg|openvpn|all] [name]
@@ -169,7 +175,7 @@ Interactive capabilities:
 
 - **Zero `easy-rsa` dependency**: Uses `openssl` directly to generate a 10-year ECDSA `prime256v1` CA, server certificate, per-client certificates, 2048-bit `tls-crypt` static key, and a 10-year CRL (`crl.pem`), all stored inside `/etc/ss-rust/openvpn/pki/` (`0700`/`0600`).
 - **Isolated TUN & NAT**: Uses dedicated interface `tun-ssrust`, isolated subnet `10.67.67.0/24` (plus `fd42:67:67::/64` when IPv6 is enabled, never overlapping WireGuard's `10.66.66.0/24`), independent `/etc/sysctl.d/99-ss-rust-openvpn.conf`, and systemd-managed `nat.sh up/down` `iptables`/`ip6tables` NAT + MSS clamping rules under `ss-rust-openvpn.service`.
-- **Flexible Port, Transport & Multi-Client**: Supports custom port (default `1194`), transport (`udp` default or `tcp`), and custom client names (default `client1`). Adding/revoking clients updates `crl.pem` immediately; changing port or transport automatically regenerates all `.ovpn` files.
+- **Flexible Port, Transport & Multi-Client**: Supports custom port (default `1194`), transport (`udp` default or `tcp`, case-insensitive, selectable interactively, via `--proto udp|tcp` / positional CLI args, or switched anytime with `./ss-rust.sh ovpn-proto <udp|tcp>` with automatic rollback on bind/start failure), and custom client names (default `client1`). Adding/revoking clients updates `crl.pem` immediately; changing port or transport automatically regenerates `server.conf` and all `.ovpn` files.
 - **Output**: Self-contained single-file `/etc/ss-rust/openvpn/clients/<client>.ovpn` (`0600`) with inline `<ca>`, `<cert>`, `<key>`, and `<tls-crypt>` blocks ready for OpenVPN Connect, OpenVPN GUI, and Tunnelblick.
 
 ---
@@ -184,16 +190,19 @@ Interactive capabilities:
   - `/etc/ss-rust/anytls.json`, `/etc/ss-rust/anytls.crt`, `/etc/ss-rust/anytls.key`, `/etc/ss-rust/anytls.meta` (`0600`) — AnyTLS config, TLS cert/key, & mode metadata
   - `/etc/ss-rust/wg/`, `/etc/ss-rust/wg/peers/`, `/etc/ss-rust/wg/clients/` (`0700`) — WireGuard state directory
     - `server.meta`, `wg-singbox.json`, `peers/<peer>.meta`, `clients/<peer>.conf` (`0600`)
-- **Kernel WireGuard config & sysctl** *(kernel backend only)*:
-  - `/etc/wireguard/wg-ssrust.conf` (`0600`, inside `0700` dir when created by `ss-rust.sh`)
-  - `/etc/sysctl.d/99-ss-rust-wg.conf` (`0644`)
+  - `/etc/ss-rust/openvpn/`, `/etc/ss-rust/openvpn/pki/`, `/etc/ss-rust/openvpn/clients/` (`0700`) — OpenVPN state directory
+    - `server.meta`, `server.conf`, `nat.sh` (`0700`), `pki/{ca,server,<client>}.{crt,key}`, `pki/tls-crypt.key`, `pki/crl.pem`, `clients/<client>.meta`, `clients/<client>.ovpn` (`0600`)
+- **Kernel WireGuard & OpenVPN sysctl**:
+  - `/etc/wireguard/wg-ssrust.conf` (`0600`, inside `0700` dir when created by `ss-rust.sh`, kernel WireGuard only)
+  - `/etc/sysctl.d/99-ss-rust-wg.conf` (`0644`, kernel WireGuard only)
+  - `/etc/sysctl.d/99-ss-rust-openvpn.conf` (`0644`, OpenVPN only)
 - **Binaries**: `/usr/local/bin/` (`0755`)
   - `ssservice` + symlinks `ss-rust`, `ssserver`, `sslocal`
   - `ss-rust.glibc-bak` (preserved backup if a legacy non-symlink `ss-rust` existed)
   - `snell-server`
   - `ss-rust-anytls` *(shared by AnyTLS and userspace WireGuard)*
 - **Systemd units**: `/etc/systemd/system/`
-  - `ss-rust.service`, `ss-rust-socks.service`, `ss-rust-snell.service`, `ss-rust-anytls.service`, `ss-rust-wg.service` *(userspace WireGuard)*, and `wg-quick@wg-ssrust.service` *(kernel WireGuard)*
+  - `ss-rust.service`, `ss-rust-socks.service`, `ss-rust-snell.service`, `ss-rust-anytls.service`, `ss-rust-wg.service` *(userspace WireGuard)*, `wg-quick@wg-ssrust.service` *(kernel WireGuard)*, and `ss-rust-openvpn.service` *(OpenVPN)*
 
 ---
 
@@ -221,14 +230,15 @@ For automated testing without modifying live host state:
 
 ## Third-Party / Legacy Protocol Detection & Cleanup
 
-`ss-rust.sh` detects non-script-managed / legacy installations across both the 5 supported protocol families and common mainstream proxies before they conflict or leave orphan listeners behind:
+`ss-rust.sh` detects non-script-managed / legacy installations across both the 6 supported protocol families and common mainstream proxies before they conflict or leave orphan listeners behind:
 
-- **Same 5 protocol families**:
+- **Same 6 protocol families**:
   - Shadowsocks: `shadowsocks-libev`, third-party `shadowsocks-rust` / `ssserver`, legacy non-symlink `/usr/local/bin/ss-rust`, `go-shadowsocks2` / `shadowsocks-go` / `shadowsocksr`
   - SOCKS5: `danted` (`dante-server`), `gost`, `microsocks`, `3proxy`
   - Snell: third-party `snell.service` / `snell-server.service` / `/etc/snell*` / `/usr/local/snell` / `/opt/snell`
   - AnyTLS / sing-box: standalone `anytls-server` / `anytls-rs` and system/third-party `sing-box`
   - WireGuard: non-`wg-ssrust` interfaces (`wg0.conf`, `wg-quick@*.service`, `awg-quick@*.service`) without touching `wireguard-tools`
+  - OpenVPN: third-party scripts (such as Nyr `git.io/vpn` / Angristan): `openvpn@*.service`, `openvpn-server@*.service`, `openvpn-iptables.service`, `iptables-openvpn.service`, `/etc/openvpn/{,server/}*.conf`, `easy-rsa` PKI, `99-openvpn-forward.conf`, and drop-ins, while keeping the `openvpn` package and ignoring the idle distro `openvpn.service` umbrella unit
 - **Common mainstream proxies & panels**: `xray`, `v2ray`, `hysteria` (`hy2`), `tuic`, `trojan` / `trojan-go`, `x-ui` / `3x-ui`, and `mihomo` / `clash`.
 - **Safety guarantees**:
   - Canonical path validation & strict allowlist: deletes only explicitly allowlisted proxy files (`rm -f`) and proxy-owned directories (`rm -rf`), rejecting traversal (`..`), `//`, symlinks escaping `SS_RUST_LEGACY_ROOT`, system directories (`/etc`, `/usr/local/bin`, `/etc/wireguard`, `/lib/systemd/system`), and `dpkg`-owned binaries (handled via `apt-get purge`).
@@ -263,9 +273,10 @@ Remove an individual protocol cleanly:
 ./ss-rust.sh uninstall snell
 ./ss-rust.sh uninstall anytls
 ./ss-rust.sh uninstall wg
+./ss-rust.sh uninstall openvpn
 ```
 
-Or remove all 5 protocols, binaries, systemd units, `/etc/wireguard/wg-ssrust.conf`, `/etc/sysctl.d/99-ss-rust-wg.conf`, and `/etc/ss-rust`:
+Or remove all 6 protocols, binaries, systemd units, `/etc/wireguard/wg-ssrust.conf`, `/etc/sysctl.d/99-ss-rust-wg.conf`, `/etc/sysctl.d/99-ss-rust-openvpn.conf`, and `/etc/ss-rust`:
 
 ```sh
 ./ss-rust.sh uninstall all

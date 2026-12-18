@@ -3,7 +3,7 @@
 # 基于 musl / 静态编译二进制，兼容各类 Debian / Ubuntu 发行版，无需高版本 glibc。
 set -euo pipefail
 
-SH_VER="2.2.1"
+SH_VER="2.3.0"
 SELF_URL="https://raw.githubusercontent.com/joshcheng820222/ss-rust/master/ss-rust.sh"
 
 # ---------- 可通过环境变量覆盖，便于沙箱化自动化测试 ----------
@@ -470,9 +470,17 @@ valid_openvpn_client_name() {
   [[ $low != "server" && $low != "ca" ]]
 }
 
+normalize_openvpn_proto() {
+  local p
+  p=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')
+  case "$p" in
+    udp|tcp) printf '%s' "$p"; return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 valid_openvpn_proto() {
-  local p=${1:-}
-  [[ $p == "udp" || $p == "tcp" ]]
+  normalize_openvpn_proto "${1:-}" >/dev/null
 }
 
 validate_safe_credential() {
@@ -716,6 +724,23 @@ port_in_use_by_system() {
   fi
   for addr in $addrs; do
     if [[ ${addr##*:} == "$port" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+port_in_use_tcp() {
+  local port=$1 addr addrs=''
+  if command -v ss >/dev/null 2>&1; then
+    addrs=$(ss -H -tln 2>/dev/null | awk '{print $4}' || true)
+  elif command -v netstat >/dev/null 2>&1; then
+    addrs=$(netstat -tln 2>/dev/null | awk 'NR>2 {print $4}' || true)
+  fi
+  for addr in $addrs; do
+    addr=${addr##*:}
+    addr=${addr%%\%*}
+    if [[ $addr == "$port" ]]; then
       return 0
     fi
   done
@@ -3591,7 +3616,8 @@ openvpn_render_all_client_ovpns() {
 install_openvpn_core() {
   local port=$1 init_client=${2:-} proto=${3:-$OVPN_DEFAULT_PROTO}
   assert_port_available "$port" openvpn
-  valid_openvpn_proto "$proto" || die "无效的 OpenVPN 传输协议: ${proto} (仅支持 udp 或 tcp)."
+  proto=$(normalize_openvpn_proto "$proto") \
+    || die "无效的 OpenVPN 传输协议: ${3:-} (仅支持 udp 或 tcp)."
   local explicit_client=0
   if [[ -n $init_client ]]; then
     explicit_client=1
@@ -3712,17 +3738,30 @@ openvpn_update_port() {
 }
 
 openvpn_update_proto() {
-  local new_proto=$1
+  local raw_proto=${1:-} new_proto prev_proto
   proto_installed openvpn || die "OpenVPN 尚未安装."
-  valid_openvpn_proto "$new_proto" || die "无效的 OpenVPN 传输协议: ${new_proto} (仅支持 udp 或 tcp)."
+  [[ -n $raw_proto ]] || die "请指定传输协议 (用法: ./ss-rust.sh ovpn-proto <udp|tcp>)."
+  new_proto=$(normalize_openvpn_proto "$raw_proto") \
+    || die "无效的 OpenVPN 传输协议: ${raw_proto} (仅支持 udp 或 tcp)."
   read_openvpn_server_meta
+  prev_proto=$ovpn_proto
   ovpn_proto=$new_proto
   write_openvpn_server_meta
   openvpn_render_server_config
   openvpn_render_all_client_ovpns
   firewall_open "$ovpn_port" "$new_proto"
-  systemd_apply_and_verify openvpn "$ovpn_port"
-  info "OpenVPN 传输协议已更新为 ${ovpn_port}/${new_proto}，并已同步所有 .ovpn 客户端配置."
+  if ! systemd_apply_and_verify_soft openvpn "$ovpn_port"; then
+    if [[ $prev_proto != "$new_proto" ]]; then
+      note "切换到 ${ovpn_port}/${new_proto} 失败，正在回滚至 ${ovpn_port}/${prev_proto}..."
+      ovpn_proto=$prev_proto
+      write_openvpn_server_meta
+      openvpn_render_server_config
+      openvpn_render_all_client_ovpns
+      systemd_restart_and_verify_soft openvpn "$ovpn_port" || true
+    fi
+    die "OpenVPN 切换传输协议至 ${ovpn_port}/${new_proto} 失败，请检查端口占用或上方日志."
+  fi
+  info "OpenVPN 传输协议已更新为 ${ovpn_port}/${new_proto}，已同步所有 .ovpn 客户端配置（请重新导入 .ovpn）。"
 }
 
 openvpn_list_clients() {
@@ -4759,11 +4798,21 @@ view_status() {
         listen_ok=0
         if [[ $p == "wg" ]]; then
           wg_port_listening "$port" && listen_ok=1
+        elif [[ $p == "openvpn" ]]; then
+          if [[ $ovpn_proto == "tcp" ]]; then
+            port_in_use_tcp "$port" && listen_ok=1
+          else
+            port_in_use_udp "$port" && listen_ok=1
+          fi
         else
           port_in_use_by_system "$port" && listen_ok=1
         fi
         if (( listen_ok == 0 )); then
-          note "   警告: 端口 ${port} 当前未监听!"
+          if [[ $p == "openvpn" ]]; then
+            note "   警告: 端口 ${port}/${ovpn_proto} 当前未监听!"
+          else
+            note "   警告: 端口 ${port} 当前未监听!"
+          fi
         fi
       fi
     else
@@ -5193,12 +5242,15 @@ prompt_openvpn_client_name() {
 }
 
 prompt_openvpn_proto() {
-  local def=${1:-$OVPN_DEFAULT_PROTO} def_num=1
+  local def def_num=1
+  def=$(normalize_openvpn_proto "${1:-$OVPN_DEFAULT_PROTO}" 2>/dev/null || printf '%s' "$OVPN_DEFAULT_PROTO")
   [[ $def == "tcp" ]] && def_num=2
   while true; do
+    hr
     echo -e "请选择 OpenVPN 传输协议："
-    echo -e " $(gn "1.") UDP (推荐，延迟低、吞吐高)"
-    echo -e " $(gn "2.") TCP (穿透受限网络，避免 UDP 限速)"
+    echo -e " $(gn "1.") UDP (默认推荐，延迟低、吞吐高)"
+    echo -e " $(gn "2.") TCP (适合受限网络或 UDP 被限速场景)"
+    hr
     read -r -e -p "(默认：${def_num} - ${def})：" p_sel
     case "${p_sel:-$def_num}" in
       1|udp|UDP) input_ovpn_proto="udp" ;;
@@ -5212,8 +5264,13 @@ prompt_openvpn_proto() {
 
 wizard_install_openvpn() {
   check_legacy_conflict_for_proto openvpn 1
+  local cur_proto=$OVPN_DEFAULT_PROTO
+  if proto_installed openvpn; then
+    cur_proto=$(meta_get "$OVPN_SERVER_META" OVPN_PROTO)
+    [[ -n $cur_proto ]] || cur_proto=$OVPN_DEFAULT_PROTO
+  fi
   prompt_port_for openvpn
-  prompt_openvpn_proto "$OVPN_DEFAULT_PROTO"
+  prompt_openvpn_proto "$cur_proto"
   prompt_openvpn_client_name client1
   install_openvpn_core "$input_port" "$input_ovpn_client" "$input_ovpn_proto"
   view_openvpn "$input_ovpn_client"
@@ -5232,7 +5289,7 @@ openvpn_manage_menu() {
     echo -e " $(gn "2.") 查看客户端列表与 .ovpn 配置"
     echo -e " $(gn "3.") 吊销并删除客户端 Client (更新 CRL)"
     echo -e " $(gn "4.") 修改监听端口 (${ovpn_port}/${ovpn_proto})"
-    echo -e " $(gn "5.") 切换传输协议 (当前 ${ovpn_proto})"
+    echo -e " $(gn "5.") 切换传输协议 TCP/UDP (当前 ${ovpn_proto})"
     echo -e " $(gn "0.") 返回"
     hr
     read -r -e -p "请输入选项 [0-5]：" och
@@ -5416,7 +5473,7 @@ config_menu() {
       read_openvpn_server_meta
       echo && hr
       echo -e " $(gn "1.") 修改 监听端口 (${ovpn_port}/${ovpn_proto})"
-      echo -e " $(gn "2.") 切换 传输协议 (${ovpn_proto})"
+      echo -e " $(gn "2.") 切换 传输协议 TCP/UDP (当前 ${ovpn_proto})"
       echo -e " $(gn "3.") 多客户端 Client 管理 (新增 / 查看 / 吊销)"
       echo -e " $(gn "4.") 重新部署 OpenVPN"
       hr
@@ -5633,7 +5690,7 @@ legacy_unit_name_allowed_for_component() {
     awg-3p)
       case "$u" in awg-quick@*.service) return 0 ;; esac ;;
     openvpn-3p)
-      case "$u" in openvpn.service|openvpn@*.service|openvpn-server@*.service) return 0 ;; esac ;;
+      case "$u" in openvpn.service|openvpn@*.service|openvpn-server@*.service|openvpn-iptables.service|iptables-openvpn.service) return 0 ;; esac ;;
     xray)
       case "$u" in xray.service|xray@*.service) return 0 ;; esac ;;
     v2ray)
@@ -5673,7 +5730,7 @@ legacy_unit_name_allowed() {
     snell.service|snell-server.service|snell@*.service|snell-v*.service| \
     anytls.service|anytls-server.service|anytls-rs.service| \
     sing-box.service|sing-box@*.service|singbox.service| \
-    awg-quick@*.service|openvpn.service|openvpn@*.service|openvpn-server@*.service| \
+    awg-quick@*.service|openvpn.service|openvpn@*.service|openvpn-server@*.service|openvpn-iptables.service|iptables-openvpn.service| \
     xray.service|xray@*.service|v2ray.service|v2ray@*.service| \
     hysteria-server.service|hysteria-server@*.service|hysteria.service|hy2.service| \
     tuic.service|tuic-server.service|trojan.service|trojan-go.service|trojan-gfw.service| \
@@ -5705,6 +5762,14 @@ legacy_rel_owned_by_component() {
       anytls-3p) case "$rel" in /etc/anytls|/usr/local/etc/anytls|/usr/local/anytls) return 0 ;; esac; return 1 ;;
       singbox-3p) case "$rel" in /etc/sing-box|/usr/local/etc/sing-box) return 0 ;; esac; return 1 ;;
       awg-3p) [[ $rel == "/etc/amnezia/amneziawg" ]] ;;
+      openvpn-3p)
+        case "$rel" in
+          /etc/openvpn/server/easy-rsa|/etc/openvpn/easy-rsa|/etc/systemd/system/openvpn-server@.service.d)
+            return 0 ;;
+          /etc/systemd/system/openvpn-server@*.service.d)
+            [[ ${rel#/etc/systemd/system/} != */* ]] && return 0 ;;
+        esac
+        return 1 ;;
       xray) case "$rel" in /usr/local/etc/xray|/etc/xray|/usr/local/share/xray) return 0 ;; esac; return 1 ;;
       v2ray) case "$rel" in /usr/local/etc/v2ray|/etc/v2ray|/usr/local/share/v2ray) return 0 ;; esac; return 1 ;;
       hysteria) [[ $rel == "/etc/hysteria" ]] ;;
@@ -5764,7 +5829,17 @@ legacy_rel_owned_by_component() {
     awg-3p)
       [[ $rel == "/usr/local/bin/amneziawg-go" || $rel == "/usr/bin/awg" ]] ;;
     openvpn-3p)
-      case "$rel" in /etc/openvpn/*.conf|/etc/openvpn/server/*.conf) return 0 ;; esac; return 1 ;;
+      case "$rel" in
+        /etc/openvpn/*.conf|/etc/openvpn/server/*.conf| \
+        /etc/openvpn/server/ca.crt|/etc/openvpn/server/server.crt|/etc/openvpn/server/server.key| \
+        /etc/openvpn/server/tc.key|/etc/openvpn/server/ta.key|/etc/openvpn/server/dh.pem| \
+        /etc/openvpn/server/crl.pem|/etc/openvpn/server/client-common.txt| \
+        /etc/openvpn/server/openvpn-status.log|/etc/openvpn/server/ipp.txt| \
+        /etc/sysctl.d/99-openvpn-forward.conf|/etc/sysctl.d/30-openvpn-forward.conf| \
+        /etc/iptables/add-openvpn-rules.sh|/etc/iptables/rm-openvpn-rules.sh)
+          return 0 ;;
+      esac
+      return 1 ;;
     xray)
       [[ $rel == "/usr/local/bin/xray" || $rel == "/usr/bin/xray" ]] ;;
     v2ray)
@@ -5816,10 +5891,14 @@ legacy_path_allowed_for_deletion() {
       /etc/shadowsocks-libev|/etc/shadowsocks-rust|/etc/shadowsocks-go|/etc/shadowsocksr| \
       /etc/gost|/etc/3proxy|/etc/snell|/usr/local/snell|/root/snell|/opt/snell| \
       /etc/anytls|/usr/local/etc/anytls|/usr/local/anytls|/etc/sing-box|/usr/local/etc/sing-box| \
-      /etc/amnezia/amneziawg|/usr/local/etc/xray|/etc/xray|/usr/local/share/xray| \
+      /etc/amnezia/amneziawg|/etc/openvpn/server/easy-rsa|/etc/openvpn/easy-rsa|/etc/systemd/system/openvpn-server@.service.d| \
+      /usr/local/etc/xray|/etc/xray|/usr/local/share/xray| \
       /usr/local/etc/v2ray|/etc/v2ray|/usr/local/share/v2ray|/etc/hysteria|/etc/tuic| \
       /etc/trojan|/etc/trojan-go|/usr/local/etc/trojan|/usr/local/x-ui|/etc/x-ui| \
       /etc/mihomo|/etc/clash)
+        ;;
+      /etc/systemd/system/openvpn-server@*.service.d)
+        [[ ${rel#/etc/systemd/system/} != */* ]] || return 1
         ;;
       *)
         return 1
@@ -5843,7 +5922,13 @@ legacy_path_allowed_for_deletion() {
           allowed=1
         fi
         ;;
-      /etc/openvpn/*.conf|/etc/openvpn/server/*.conf)
+      /etc/openvpn/*.conf|/etc/openvpn/server/*.conf| \
+      /etc/openvpn/server/ca.crt|/etc/openvpn/server/server.crt|/etc/openvpn/server/server.key| \
+      /etc/openvpn/server/tc.key|/etc/openvpn/server/ta.key|/etc/openvpn/server/dh.pem| \
+      /etc/openvpn/server/crl.pem|/etc/openvpn/server/client-common.txt| \
+      /etc/openvpn/server/openvpn-status.log|/etc/openvpn/server/ipp.txt| \
+      /etc/sysctl.d/99-openvpn-forward.conf|/etc/sysctl.d/30-openvpn-forward.conf| \
+      /etc/iptables/add-openvpn-rules.sh|/etc/iptables/rm-openvpn-rules.sh)
         allowed=1
         ;;
       /etc/ss-rust/config.json)
@@ -6540,12 +6625,104 @@ scan_legacy_protocols() {
     "/usr/local/bin/amneziawg-go /usr/bin/awg" \
     "/etc/amnezia/amneziawg"
 
-  # 6. OpenVPN (第三方 / 系统默认服务，不卸载 openvpn 系统包以免影响本脚本)
-  legacy_scan_entry "openvpn-3p" "openvpn" "OpenVPN (系统/第三方)" \
-    "openvpn.service openvpn@*.service openvpn-server@*.service" \
-    "" \
-    "" \
-    "/etc/openvpn/server.conf /etc/openvpn/server/server.conf"
+  # 6. OpenVPN (第三方脚本如 Nyr git.io/vpn / Angristan 等；不卸载 openvpn 系统包，也不把发行版自带空 openvpn.service 误判为冲突)
+  local ovpn_units="" ovpn_seen_units=" " ovpn_cfgs="" ovpn_port_cfgs="" ovpn_u ovpn_f ovpn_d ovpn_active=0 ovpn_src="文件残留" ovpn_state="残留文件" ovpn_ports=""
+  prev_nullglob=$(shopt -p nullglob || true)
+  shopt -s nullglob
+  for ovpn_d in \
+    "$(legacy_path "/etc/systemd/system")" \
+    "$(legacy_path "/etc/systemd/system/multi-user.target.wants")" \
+    "$(legacy_path "/lib/systemd/system")" \
+    "$(legacy_path "/usr/lib/systemd/system")"; do
+    for ovpn_f in \
+      "${ovpn_d}"/openvpn@*.service \
+      "${ovpn_d}"/openvpn-server@*.service \
+      "${ovpn_d}"/openvpn-iptables.service \
+      "${ovpn_d}"/iptables-openvpn.service; do
+      [[ -e $ovpn_f || -L $ovpn_f ]] || continue
+      ovpn_u=$(basename "$ovpn_f")
+      [[ $ovpn_u == *@.service ]] && continue
+      legacy_is_managed_unit "$ovpn_u" && continue
+      if [[ $ovpn_seen_units != *" ${ovpn_u} "* ]]; then
+        ovpn_seen_units+="${ovpn_u} "
+        ovpn_units+="${ovpn_units:+ }${ovpn_u}"
+      fi
+    done
+  done
+  if [[ -z $LEGACY_ROOT && $SKIP_SYSTEMD != "1" ]] && command -v systemctl >/dev/null 2>&1; then
+    while IFS= read -r ovpn_u; do
+      [[ -n $ovpn_u && $ovpn_u != *@.service ]] || continue
+      legacy_is_managed_unit "$ovpn_u" && continue
+      if [[ $ovpn_seen_units != *" ${ovpn_u} "* ]]; then
+        ovpn_seen_units+="${ovpn_u} "
+        ovpn_units+="${ovpn_units:+ }${ovpn_u}"
+      fi
+    done < <(systemctl list-units --type=service --state=active --plain --no-legend \
+      'openvpn@*' 'openvpn-server@*' 'openvpn-iptables.service' 'iptables-openvpn.service' 2>/dev/null | awk '{print $1}' || true)
+  fi
+  for ovpn_f in "$(legacy_path "/etc/openvpn")"/*.conf "$(legacy_path "/etc/openvpn/server")"/*.conf; do
+    [[ -e $ovpn_f || -L $ovpn_f ]] || continue
+    if legacy_path_allowed_for_deletion "$ovpn_f" file 0 "openvpn-3p"; then
+      ovpn_cfgs=$(legacy_pipe_append_unique "$ovpn_cfgs" "$ovpn_f")
+      ovpn_port_cfgs=$(legacy_pipe_append_unique "$ovpn_port_cfgs" "$ovpn_f")
+    fi
+  done
+  if [[ -n $ovpn_units || -n $ovpn_cfgs ]]; then
+    # 存在真实第三方 OpenVPN 时，一并清理 Nyr / Angristan 常见伴随目录、证书、sysctl 与 drop-in
+    for ovpn_f in \
+      "$(legacy_path "/etc/openvpn/server/easy-rsa")" \
+      "$(legacy_path "/etc/openvpn/easy-rsa")" \
+      "$(legacy_path "/etc/systemd/system/openvpn-server@.service.d")" \
+      "$(legacy_path "/etc/systemd/system")"/openvpn-server@*.service.d; do
+      [[ ! -L $ovpn_f && -d $ovpn_f ]] || continue
+      if legacy_path_allowed_for_deletion "$ovpn_f" dir 0 "openvpn-3p"; then
+        ovpn_cfgs=$(legacy_pipe_append_unique "$ovpn_cfgs" "$ovpn_f")
+      fi
+    done
+    for ovpn_f in \
+      "$(legacy_path "/etc/openvpn/server/ca.crt")" \
+      "$(legacy_path "/etc/openvpn/server/server.crt")" \
+      "$(legacy_path "/etc/openvpn/server/server.key")" \
+      "$(legacy_path "/etc/openvpn/server/tc.key")" \
+      "$(legacy_path "/etc/openvpn/server/ta.key")" \
+      "$(legacy_path "/etc/openvpn/server/dh.pem")" \
+      "$(legacy_path "/etc/openvpn/server/crl.pem")" \
+      "$(legacy_path "/etc/openvpn/server/client-common.txt")" \
+      "$(legacy_path "/etc/openvpn/server/openvpn-status.log")" \
+      "$(legacy_path "/etc/openvpn/server/ipp.txt")" \
+      "$(legacy_path "/etc/sysctl.d/99-openvpn-forward.conf")" \
+      "$(legacy_path "/etc/sysctl.d/30-openvpn-forward.conf")" \
+      "$(legacy_path "/etc/iptables/add-openvpn-rules.sh")" \
+      "$(legacy_path "/etc/iptables/rm-openvpn-rules.sh")"; do
+      [[ -e $ovpn_f || -L $ovpn_f ]] || continue
+      if legacy_path_allowed_for_deletion "$ovpn_f" file 0 "openvpn-3p"; then
+        ovpn_cfgs=$(legacy_pipe_append_unique "$ovpn_cfgs" "$ovpn_f")
+      fi
+    done
+    if [[ $ovpn_seen_units == *" openvpn@"* ]] && legacy_unit_active "openvpn.service"; then
+      ovpn_seen_units+="openvpn.service "
+      ovpn_units+="${ovpn_units:+ }openvpn.service"
+    fi
+    [[ -n $ovpn_units ]] && ovpn_src="systemd"
+    for ovpn_u in $ovpn_units; do
+      if legacy_unit_active "$ovpn_u"; then
+        ovpn_active=1
+        break
+      fi
+    done
+    if (( ovpn_active == 1 )); then
+      ovpn_state="运行中"
+      ovpn_ports=$(legacy_live_ports_for_unit "$ovpn_units")
+    elif [[ -n $ovpn_units ]]; then
+      ovpn_state="已停止"
+    fi
+    if [[ -z $ovpn_ports && -n $ovpn_port_cfgs ]]; then
+      ovpn_ports=$(legacy_extract_ports_from_config "$ovpn_port_cfgs")
+    fi
+    [[ -n $ovpn_ports ]] || ovpn_ports="-"
+    legacy_add_item "openvpn-3p" "openvpn" "OpenVPN (系统/第三方)" "$ovpn_src" "$ovpn_units" "" "" "$ovpn_cfgs" "$ovpn_ports" "$ovpn_state" "保留 openvpn 系统包供本脚本共用"
+  fi
+  eval "$prev_nullglob"
 
   # 7. 常见主流代理 / 面板
   legacy_scan_entry "xray" "other" "Xray" \
@@ -6654,7 +6831,7 @@ uninstall_legacy_index() {
           echo -e "${RED}无法确认 systemd 服务状态: ${u}${RESET}" >&2
           stop_err=1
           had_err=1
-        elif [[ $load_st != "not-found" ]]; then
+        elif [[ $load_st != "not-found" ]] && ! legacy_unit_confirmed_stopped "$u"; then
           echo -e "${RED}停止 systemd 服务失败 (systemctl stop 退出 ${stop_rc}，状态 ${load_st}): ${u}${RESET}" >&2
           stop_err=1
           had_err=1
@@ -6726,6 +6903,10 @@ uninstall_legacy_index() {
         continue
       fi
     fi
+    # openvpn 系统包保留供本脚本使用，其自带 vendor 单元 openvpn.service 不视为残留错误
+    if [[ $comp_id == "openvpn-3p" && $u == "openvpn.service" ]]; then
+      continue
+    fi
     local vendor_u1 vendor_u2
     vendor_u1=$(legacy_path "/lib/systemd/system/${u}")
     vendor_u2=$(legacy_path "/usr/lib/systemd/system/${u}")
@@ -6752,6 +6933,9 @@ uninstall_legacy_index() {
 
   if [[ -z $LEGACY_ROOT && $SKIP_SYSTEMD != "1" ]] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
+    if [[ $comp_id == "openvpn-3p" ]] && command -v sysctl >/dev/null 2>&1; then
+      sysctl --system >/dev/null 2>&1 || true
+    fi
   fi
 
   if (( had_err == 0 )); then
@@ -6930,7 +7114,7 @@ start_menu() {
  $(gn " 3.") 安装 Snell (默认 v6，可选 v5)
  $(gn " 4.") 安装 AnyTLS (sing-box 内核)
  $(gn " 5.") 安装 WireGuard (自动内核优先 + 静态回退)
- $(gn " 6.") 安装 OpenVPN (内置 PKI + 多客户端 .ovpn)
+ $(gn " 6.") 安装 OpenVPN (内置 PKI + 多客户端 .ovpn，可选 UDP/TCP)
  $(gn " 7.") 一键安装全部 6 协议
 ==================管理==================
  $(gn " 8.") 检查更新与升级组件内核
@@ -6942,7 +7126,7 @@ start_menu() {
  $(gn "14.") 查看配置与客户端分享链接
  $(gn "15.") 查看运行状态与监听端口
  $(gn "16.") WireGuard 多设备 Peer 管理
- $(gn "17.") OpenVPN 多客户端管理
+ $(gn "17.") OpenVPN 管理 (多客户端 / 端口 / TCP-UDP 协议)
  $(gn "18.") 检测与卸载其他版本/第三方协议
 ========================================
  $(gn "00.") 退出脚本
@@ -6995,8 +7179,9 @@ ss-rust.sh v${SH_VER} - 多协议代理一键管理脚本 (SS/SS2022, SOCKS5, Sn
   ./ss-rust.sh wg-add [peer_name]           新增 WireGuard Peer (省略名称自动编号 peer2/peer3...) 并打印配置
   ./ss-rust.sh wg-del <peer_name>           删除并吊销指定 WireGuard Peer (至少保留 1 个)
   ./ss-rust.sh wg-list                      列出所有 WireGuard Peers 及内网 IP / .conf 路径
-  ./ss-rust.sh openvpn [port] [client_name] [udp|tcp]
-                                            非交互安装 OpenVPN (别名 ovpn；默认 1194/udp, client1)
+  ./ss-rust.sh openvpn [port] [client_name] [udp|tcp] [--proto udp|tcp]
+                                            非交互安装 OpenVPN (别名 ovpn；默认 1194/udp, client1；也支持 openvpn [port] tcp|udp)
+  ./ss-rust.sh ovpn-proto <udp|tcp>         切换已安装 OpenVPN 传输协议 (UDP/TCP) 并同步所有 .ovpn 配置
   ./ss-rust.sh ovpn-add [client_name]       新增 OpenVPN 客户端 (省略名称自动编号 client2/client3...) 并输出 .ovpn
   ./ss-rust.sh ovpn-del <client_name>       吊销证书(更新 CRL)并删除指定 OpenVPN 客户端 (至少保留 1 个)
   ./ss-rust.sh ovpn-list                    列出所有 OpenVPN 客户端及 .ovpn 路径
@@ -7103,15 +7288,83 @@ if [[ $# -gt 0 ]]; then
       ;;
     openvpn|ovpn)
       check_legacy_conflict_for_proto openvpn 0
-      ovpn_cli_port=$(choose_cli_port openvpn "${1:-}")
-      ovpn_cli_client=${2:-}
-      ovpn_cli_proto=${3:-$OVPN_DEFAULT_PROTO}
+      ovpn_pos_args=()
+      ovpn_flag_proto=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --proto|-p)
+            [[ $# -ge 2 ]] || die "参数 $1 需要指定 udp 或 tcp."
+            [[ -z $ovpn_flag_proto ]] || die "重复指定了 OpenVPN 传输协议."
+            ovpn_flag_proto=$(normalize_openvpn_proto "$2") \
+              || die "无效的 OpenVPN 传输协议: $2 (仅支持 udp 或 tcp)."
+            shift 2
+            ;;
+          --proto=*)
+            [[ -z $ovpn_flag_proto ]] || die "重复指定了 OpenVPN 传输协议."
+            ovpn_flag_proto=$(normalize_openvpn_proto "${1#--proto=}") \
+              || die "无效的 OpenVPN 传输协议: ${1#--proto=} (仅支持 udp 或 tcp)."
+            shift
+            ;;
+          --*)
+            die "未知 OpenVPN 参数: $1 (用法: ./ss-rust.sh openvpn [port] [client_name] [udp|tcp] [--proto udp|tcp])"
+            ;;
+          *)
+            ovpn_pos_args+=("$1")
+            shift
+            ;;
+        esac
+      done
+      ovpn_raw_port=""
+      ovpn_cli_client=""
+      ovpn_cli_proto=""
+      case "${#ovpn_pos_args[@]}" in
+        0) ;;
+        1)
+          if valid_openvpn_proto "${ovpn_pos_args[0]}"; then
+            [[ -z $ovpn_flag_proto ]] || die "重复指定了 OpenVPN 传输协议."
+            ovpn_cli_proto=${ovpn_pos_args[0]}
+          else
+            ovpn_raw_port=${ovpn_pos_args[0]}
+          fi
+          ;;
+        2)
+          if valid_openvpn_proto "${ovpn_pos_args[0]}"; then
+            [[ -z $ovpn_flag_proto ]] || die "重复指定了 OpenVPN 传输协议."
+            ovpn_cli_proto=${ovpn_pos_args[0]}
+            ovpn_cli_client=${ovpn_pos_args[1]}
+          elif [[ -z $ovpn_flag_proto ]] && valid_openvpn_proto "${ovpn_pos_args[1]}"; then
+            ovpn_raw_port=${ovpn_pos_args[0]}
+            ovpn_cli_proto=${ovpn_pos_args[1]}
+          else
+            ovpn_raw_port=${ovpn_pos_args[0]}
+            ovpn_cli_client=${ovpn_pos_args[1]}
+          fi
+          ;;
+        3)
+          [[ -z $ovpn_flag_proto ]] || die "重复指定了 OpenVPN 传输协议."
+          ovpn_raw_port=${ovpn_pos_args[0]}
+          ovpn_cli_client=${ovpn_pos_args[1]}
+          ovpn_cli_proto=${ovpn_pos_args[2]}
+          ;;
+        *)
+          die "OpenVPN 参数过多 (用法: ./ss-rust.sh openvpn [port] [client_name] [udp|tcp] [--proto udp|tcp])."
+          ;;
+      esac
+      if [[ -n $ovpn_flag_proto ]]; then
+        ovpn_cli_proto=$ovpn_flag_proto
+      elif [[ -z $ovpn_cli_proto ]]; then
+        ovpn_cli_proto=$OVPN_DEFAULT_PROTO
+      fi
+      ovpn_cli_port=$(choose_cli_port openvpn "$ovpn_raw_port")
       install_openvpn_core "$ovpn_cli_port" "$ovpn_cli_client" "$ovpn_cli_proto"
       if [[ -n $ovpn_cli_client ]] && openvpn_client_exists "$ovpn_cli_client"; then
         view_openvpn "$ovpn_cli_client"
       else
         view_openvpn
       fi
+      ;;
+    ovpn-proto|openvpn-proto)
+      openvpn_update_proto "${1:-}"
       ;;
     ovpn-add)
       openvpn_add_client_core "${1:-}"
