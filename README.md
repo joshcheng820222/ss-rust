@@ -1,4 +1,4 @@
-# ss-rust.sh (v2.3.2 Multi-Protocol Installer)
+# ss-rust.sh (v2.3.3 Multi-Protocol Installer)
 
 Production-oriented one-click installer and lifecycle manager for **6 isolated, coexisting proxy & VPN protocols** on Debian and Ubuntu (`x86_64` / `aarch64`), powered by musl / static binaries that work regardless of host `glibc` version (avoiding `GLIBC_2.38 not found` errors on Debian 12 and older systems).
 
@@ -11,7 +11,7 @@ Production-oriented one-click installer and lifecycle manager for **6 isolated, 
 | **Snell (v6 / v5)** | Official `snell-server` (`v6.0.0` default, `v5.0.1` optional) | `ss-rust-snell.service` | `/etc/ss-rust/snell.conf`, `/etc/ss-rust/snell.meta` | `6160` (TCP/UDP) |
 | **AnyTLS** | Static `sing-box` installed as `ss-rust-anytls` | `ss-rust-anytls.service` | `/etc/ss-rust/anytls.json`, `anytls.crt`, `anytls.key`, `anytls.meta` | `8443` (TCP) |
 | **WireGuard (Multi-Peer)** | Dual-engine: Linux kernel `wg-quick` (`wg-ssrust`, preferred) + static `sing-box` (`ss-rust-anytls`, automatic fallback) | `wg-quick@wg-ssrust.service` *(kernel)* / `ss-rust-wg.service` *(userspace)* | `/etc/wireguard/wg-ssrust.conf` *(kernel)* or `/etc/ss-rust/wg/wg-singbox.json` *(userspace)*, `/etc/ss-rust/wg/{server.meta,peers/*.meta,clients/*.conf}` | `51820` (UDP, MTU `1280`) |
-| **OpenVPN (Multi-Client)** | System `openvpn` + built-in `openssl` ECDSA P-256 PKI (`tun-ssrust`) | `ss-rust-openvpn.service` | `/etc/ss-rust/openvpn/{server.meta,server.conf,nat.sh,pki/*,clients/*.ovpn}` | `1194` (UDP, optional TCP) |
+| **OpenVPN (Multi-Client)** | System `openvpn` + built-in `openssl` RSA 2048 PKI (`tun-ssrust`) | `ss-rust-openvpn.service` | `/etc/ss-rust/openvpn/{server.meta,server.conf,nat.sh,pki/*,clients/*.ovpn}` | `1194` (UDP, optional TCP) |
 
 ## Key Design Highlights
 
@@ -173,10 +173,10 @@ Interactive capabilities:
 
 ### 6. OpenVPN (Built-in OpenSSL PKI + Multi-Client `.ovpn`)
 
-- **Zero `easy-rsa` dependency**: Uses `openssl` directly to generate a 10-year ECDSA `prime256v1` CA, server certificate, per-client certificates, 2048-bit `tls-crypt` static key, and a 10-year CRL (`crl.pem`), all stored inside `/etc/ss-rust/openvpn/pki/` (`0700`/`0600`).
+- **Zero `easy-rsa` dependency**: Uses `openssl` directly to generate a 10-year RSA 2048 CA, server certificate, per-client certificates (PKCS#8 keys), 2048-bit `tls-crypt` static key, and a 10-year CRL (`crl.pem`), all stored inside `/etc/ss-rust/openvpn/pki/` (`0700`/`0600`).
 - **Isolated TUN & NAT**: Uses dedicated interface `tun-ssrust`, isolated subnet `10.67.67.0/24` (plus `fd42:67:67::/64` when IPv6 is enabled, never overlapping WireGuard's `10.66.66.0/24`), independent `/etc/sysctl.d/99-ss-rust-openvpn.conf`, and systemd-managed `nat.sh up/down` `iptables`/`ip6tables` NAT + MSS clamping rules under `ss-rust-openvpn.service`.
 - **Flexible Port, Transport & Multi-Client**: Supports custom port (default `1194`), transport (`udp` default or `tcp`, case-insensitive, selectable interactively, via `--proto udp|tcp` / positional CLI args, or switched anytime with `./ss-rust.sh ovpn-proto <udp|tcp>` with automatic rollback on bind/start failure), and custom client names (default `client1`). Adding/revoking clients updates `crl.pem` immediately; changing port or transport automatically regenerates `server.conf` and all `.ovpn` files.
-- **Output**: Self-contained single-file `/etc/ss-rust/openvpn/clients/<client>.ovpn` (`0600`) with inline `<ca>`, `<cert>`, `<key>`, and `<tls-crypt>` blocks ready for OpenVPN Connect, OpenVPN GUI, and Tunnelblick.
+- **Output**: Self-contained single-file `/etc/ss-rust/openvpn/clients/<client>.ovpn` (`0600`) in UniFi UCG / Nyr-compatible format (`proto tcp|udp`, `auth SHA512`, `ignore-unknown-option block-outside-dns`, inline `<cert>`, `<key>`, `<ca>`, `<tls-crypt>`), ready for UniFi Cloud Gateway (UCG), OpenVPN Connect, OpenVPN GUI, and Tunnelblick.
 
 ---
 
