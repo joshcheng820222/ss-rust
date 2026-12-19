@@ -149,7 +149,7 @@ Interactive capabilities:
 
 ### 4. AnyTLS
 
-- Downloads official `SagerNet/sing-box` Linux release (fallback `v1.14.9`, with GitHub redirect rate-limit fallback and release SHA-256 verification when available) and installs it strictly as `/usr/local/bin/ss-rust-anytls` so it never conflicts with a system `sing-box` binary.
+- Downloads official `SagerNet/sing-box` Linux release (fallback `v1.14.10`, with GitHub redirect rate-limit fallback and release SHA-256 verification when available) and installs it strictly as `/usr/local/bin/ss-rust-anytls` so it never conflicts with a system `sing-box` binary.
 - Zero-domain default generates a **10-year self-signed ECDSA P-256 certificate** (`/etc/ss-rust/anytls.crt` & `/etc/ss-rust/anytls.key`) for the configured SNI (default `www.bing.com`) and computes its 64-char lowercase SHA-256 DER fingerprint. Interactive mode also supports pointing to custom certificate & key paths (`insecure=0` / `skip-cert-verify=false`).
 - Validates every generated `/etc/ss-rust/anytls.json` with `ss-rust-anytls check -c` before starting systemd.
 - **Outputs**: `anytls://` share URIs, Surge line with `server-cert-fingerprint-sha256=<fp>` (MITM-safe pinning for self-signed certs), Surge `skip-cert-verify` fallback line, Clash (Mihomo) YAML snippet, and `sing-box` outbound JSON snippet.
