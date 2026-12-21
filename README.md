@@ -1,4 +1,4 @@
-# ss-rust.sh (v2.3.3 Multi-Protocol Installer)
+# ss-rust.sh (v2.4.0 Multi-Protocol Installer)
 
 Production-oriented one-click installer and lifecycle manager for **6 isolated, coexisting proxy & VPN protocols** on Debian and Ubuntu (`x86_64` / `aarch64`), powered by musl / static binaries that work regardless of host `glibc` version (avoiding `GLIBC_2.38 not found` errors on Debian 12 and older systems).
 
@@ -70,9 +70,13 @@ Interactive capabilities:
 ./ss-rust.sh snell 6160 "" 5
 
 # AnyTLS (default SNI www.bing.com, 10-year self-signed ECDSA P-256 cert):
-# ./ss-rust.sh anytls [port] [password] [sni]
+# ./ss-rust.sh anytls [port] [password] [sni] [--acme-cf] [--cf-token <token>] [--cf-zone-id <id>] [--wildcard]
 ./ss-rust.sh anytls
 ./ss-rust.sh anytls 8443 MyAnyTLSPass123 www.microsoft.com
+# Auto-issue & auto-renew Let's Encrypt cert via Cloudflare DNS-01 (no port 80/443 required):
+CF_Token="YOUR_CF_API_TOKEN" ./ss-rust.sh anytls 8443 "" example.com --acme-cf
+CF_Token="YOUR_CF_API_TOKEN" ./ss-rust.sh anytls 8443 "" example.com --acme-cf --wildcard
+./ss-rust.sh anytls-renew           # manually check/renew AnyTLS Let's Encrypt certificate
 
 # WireGuard (default UDP port 51820, initial peer "peer1", MTU 1280):
 # ./ss-rust.sh wg [port] [peer_name] [mtu]
@@ -150,9 +154,12 @@ Interactive capabilities:
 ### 4. AnyTLS
 
 - Downloads official `SagerNet/sing-box` Linux release (fallback `v1.14.9`, with GitHub redirect rate-limit fallback and release SHA-256 verification when available) and installs it strictly as `/usr/local/bin/ss-rust-anytls` so it never conflicts with a system `sing-box` binary.
-- Zero-domain default generates a **10-year self-signed ECDSA P-256 certificate** (`/etc/ss-rust/anytls.crt` & `/etc/ss-rust/anytls.key`) for the configured SNI (default `www.bing.com`) and computes its 64-char lowercase SHA-256 DER fingerprint. Interactive mode also supports pointing to custom certificate & key paths (`insecure=0` / `skip-cert-verify=false`).
+- **3 TLS certificate modes**:
+  1. **Self-signed (zero-domain default)**: Generates a 10-year self-signed ECDSA P-256 certificate (`/etc/ss-rust/anytls.crt` & `/etc/ss-rust/anytls.key`) for the configured SNI (default `www.bing.com`) and computes its 64-char SHA-256 DER fingerprint.
+  2. **Cloudflare DNS-01 Let's Encrypt (`acme-cf`, recommended for own domains)**: Installs isolated `acme.sh` under `/etc/ss-rust/acme` (`0700`), issues an EC-256 Let's Encrypt certificate (single domain or `+ *.domain` wildcard) via Cloudflare DNS-01 without touching ports 80/443, and enables a daily systemd timer (`ss-rust-anytls-renew.timer`) that auto-renews and restarts `ss-rust-anytls.service`.
+  3. **Custom certificate (`custom`)**: Points to existing certificate and key paths.
 - Validates every generated `/etc/ss-rust/anytls.json` with `ss-rust-anytls check -c` before starting systemd.
-- **Outputs**: `anytls://` share URIs, Surge line with `server-cert-fingerprint-sha256=<fp>` (MITM-safe pinning for self-signed certs), Surge `skip-cert-verify` fallback line, Clash (Mihomo) YAML snippet, and `sing-box` outbound JSON snippet.
+- **Outputs**: `anytls://` share URIs, Surge line, Clash (Mihomo) YAML snippet, and `sing-box` outbound JSON snippet. For `acme-cf` / `custom` certificates, clients are automatically configured with `insecure=0` / `skip-cert-verify=false` and without leaf fingerprint pinning so automatic certificate renewals never break clients; for `self-signed` certificates, Surge uses MITM-safe `server-cert-fingerprint-sha256=<fp>` pinning.
 
 ### 5. WireGuard (Dual-Engine + Multi-Peer)
 
@@ -187,7 +194,7 @@ Interactive capabilities:
   - `/etc/ss-rust/socks.json` (`0600`) — SOCKS5 listener config
   - `/etc/ss-rust/socks-auth.json` (`0600`) — SOCKS5 RFC 1929 users
   - `/etc/ss-rust/snell.conf` & `/etc/ss-rust/snell.meta` (`0600`) — Snell config & version metadata
-  - `/etc/ss-rust/anytls.json`, `/etc/ss-rust/anytls.crt`, `/etc/ss-rust/anytls.key`, `/etc/ss-rust/anytls.meta` (`0600`) — AnyTLS config, TLS cert/key, & mode metadata
+  - `/etc/ss-rust/anytls.json`, `/etc/ss-rust/anytls.crt`, `/etc/ss-rust/anytls.key`, `/etc/ss-rust/anytls.meta` (`0600`) & `/etc/ss-rust/acme/` (`0700`, Cloudflare DNS-01 ACME state when enabled) — AnyTLS config, TLS cert/key, & mode metadata
   - `/etc/ss-rust/wg/`, `/etc/ss-rust/wg/peers/`, `/etc/ss-rust/wg/clients/` (`0700`) — WireGuard state directory
     - `server.meta`, `wg-singbox.json`, `peers/<peer>.meta`, `clients/<peer>.conf` (`0600`)
   - `/etc/ss-rust/openvpn/`, `/etc/ss-rust/openvpn/pki/`, `/etc/ss-rust/openvpn/clients/` (`0700`) — OpenVPN state directory
@@ -202,7 +209,7 @@ Interactive capabilities:
   - `snell-server`
   - `ss-rust-anytls` *(shared by AnyTLS and userspace WireGuard)*
 - **Systemd units**: `/etc/systemd/system/`
-  - `ss-rust.service`, `ss-rust-socks.service`, `ss-rust-snell.service`, `ss-rust-anytls.service`, `ss-rust-wg.service` *(userspace WireGuard)*, `wg-quick@wg-ssrust.service` *(kernel WireGuard)*, and `ss-rust-openvpn.service` *(OpenVPN)*
+  - `ss-rust.service`, `ss-rust-socks.service`, `ss-rust-snell.service`, `ss-rust-anytls.service`, `ss-rust-anytls-renew.{service,timer}` *(when AnyTLS ACME auto-renewal is enabled)*, `ss-rust-wg.service` *(userspace WireGuard)*, `wg-quick@wg-ssrust.service` *(kernel WireGuard)*, and `ss-rust-openvpn.service` *(OpenVPN)*
 
 ---
 
@@ -222,6 +229,7 @@ For automated testing without modifying live host state:
 | `SS_RUST_WG_BACKEND` | `auto` | Force WireGuard backend (`auto`, `kernel`, or `userspace`) |
 | `SS_RUST_WG_SYSCONFDIR` | `/etc/wireguard` | Override kernel WireGuard config directory (`wg-ssrust.conf`) |
 | `SS_RUST_OVPN_BIN` | *(auto-detected)* | Override `openvpn` binary path for sandboxed testing |
+| `SS_RUST_ACME_BIN` | *(auto-installed)* | Override `acme.sh` path for sandboxed testing |
 | `SS_RUST_OFFLINE_FALLBACK` | `0` | Set `1` to skip online upstream lookups and use pinned fallback versions |
 | `SS_RUST_UPSTREAM_TIMEOUT` | `12` | Timeout in seconds for upstream version API / web checks |
 | `SS_RUST_LEGACY_ROOT` | *(empty)* | Prefix root path for testing third-party/legacy protocol detection & cleanup safely |

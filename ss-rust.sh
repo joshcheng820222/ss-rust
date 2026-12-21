@@ -3,7 +3,7 @@
 # 基于 musl / 静态编译二进制，兼容各类 Debian / Ubuntu 发行版，无需高版本 glibc。
 set -euo pipefail
 
-SH_VER="2.3.3"
+SH_VER="2.4.0"
 SELF_URL="https://raw.githubusercontent.com/joshcheng820222/ss-rust/master/ss-rust.sh"
 SELF_API_URL="https://api.github.com/repos/joshcheng820222/ss-rust/contents/ss-rust.sh?ref=master"
 
@@ -29,6 +29,7 @@ SINGBOX_FALLBACK_SHA256_AMD64="24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf
 SINGBOX_FALLBACK_SHA256_ARM64="4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505"
 SNELL_V6_FALLBACK_VER="v6.0.0"
 SNELL_V5_FALLBACK_VER="v5.0.1"
+ACME_SH_FALLBACK_VER="3.1.8"
 SNELL_KB_URL="https://kb.nssurge.com/surge-knowledge-base/release-notes/snell"
 SNELL_KB_ZH_URL="https://kb.nssurge.com/surge-knowledge-base/zh/release-notes/snell"
 
@@ -91,6 +92,15 @@ ANYTLS_KEY="${CFGDIR}/anytls.key"
 ANYTLS_META="${CFGDIR}/anytls.meta"
 ANYTLS_UNIT_NAME="ss-rust-anytls.service"
 ANYTLS_UNIT="${UNITDIR}/${ANYTLS_UNIT_NAME}"
+ANYTLS_ACME_DIR="${CFGDIR}/acme"
+ANYTLS_ACME_CONFIG="${ANYTLS_ACME_DIR}/config"
+ANYTLS_ACME_CERTS="${ANYTLS_ACME_DIR}/certs"
+ANYTLS_ACME_BIN="${ANYTLS_ACME_DIR}/acme.sh"
+ANYTLS_RENEW_UNIT_NAME="ss-rust-anytls-renew.service"
+ANYTLS_RENEW_TIMER_NAME="ss-rust-anytls-renew.timer"
+ANYTLS_RENEW_UNIT="${UNITDIR}/${ANYTLS_RENEW_UNIT_NAME}"
+ANYTLS_RENEW_TIMER="${UNITDIR}/${ANYTLS_RENEW_TIMER_NAME}"
+ANYTLS_ACME_OVERRIDE="${SS_RUST_ACME_BIN:-}"
 
 WG_DIR="${CFGDIR}/wg"
 WG_PEERS_DIR="${WG_DIR}/peers"
@@ -2109,8 +2119,189 @@ cert_sha256_fp() {
     | sed -E 's/^.*=//' | tr -d ':\r\n ' | tr 'A-F' 'a-f'
 }
 
+ensure_acme_sh() {
+  if [[ -n $ANYTLS_ACME_OVERRIDE ]]; then
+    [[ -x $ANYTLS_ACME_OVERRIDE ]] || die "指定的 SS_RUST_ACME_BIN 不可执行: ${ANYTLS_ACME_OVERRIDE}"
+    return 0
+  fi
+  ensure_cfgdir
+  install -d -m 0700 "$ANYTLS_ACME_DIR" "$ANYTLS_ACME_CONFIG" "$ANYTLS_ACME_CERTS" "${ANYTLS_ACME_DIR}/dnsapi"
+  chmod 0700 "$ANYTLS_ACME_DIR" "$ANYTLS_ACME_CONFIG" "$ANYTLS_ACME_CERTS" "${ANYTLS_ACME_DIR}/dnsapi"
+  if [[ -x $ANYTLS_ACME_BIN && -f "${ANYTLS_ACME_DIR}/dnsapi/dns_cf.sh" ]]; then
+    return 0
+  fi
+  local tmp dir url ok=0
+  tmp=$(mktemp -d)
+  for url in \
+    "https://github.com/acmesh-official/acme.sh/archive/refs/tags/${ACME_SH_FALLBACK_VER}.tar.gz" \
+    "https://github.com/acmesh-official/acme.sh/archive/refs/heads/master.tar.gz"; do
+    info "下载 acme.sh (用于 Cloudflare DNS-01 自动申请/续期证书)..."
+    if curl -fL --retry 3 --max-time 60 -o "$tmp/acme.tar.gz" "$url" >/dev/null 2>&1 \
+      && tar -xzf "$tmp/acme.tar.gz" -C "$tmp" >/dev/null 2>&1; then
+      dir=$(find "$tmp" -maxdepth 1 -type d -name 'acme.sh-*' | head -n1 || true)
+      if [[ -n $dir && -f "$dir/acme.sh" && -f "$dir/dnsapi/dns_cf.sh" ]] && sh -n "$dir/acme.sh" >/dev/null 2>&1; then
+        install -m 0700 "$dir/acme.sh" "$ANYTLS_ACME_BIN"
+        install -m 0600 "$dir/dnsapi/dns_cf.sh" "${ANYTLS_ACME_DIR}/dnsapi/dns_cf.sh"
+        ok=1
+        break
+      fi
+    fi
+  done
+  rm -rf "$tmp"
+  (( ok == 1 )) || die "下载或安装 acme.sh 失败，请检查网络连接."
+}
+
+anytls_acme_exec() {
+  if [[ -n $ANYTLS_ACME_OVERRIDE ]]; then
+    printf '%s' "$ANYTLS_ACME_OVERRIDE"
+  else
+    printf '%s' "$ANYTLS_ACME_BIN"
+  fi
+}
+
+anytls_has_saved_cf_token() {
+  local conf="${ANYTLS_ACME_CONFIG}/account.conf"
+  [[ -f $conf ]] && grep -qE "^SAVED_CF_Token='[^']+'" "$conf" 2>/dev/null
+}
+
+anytls_write_renew_timer() {
+  local acme_bin
+  acme_bin=$(anytls_acme_exec)
+  install -d -m 0755 "$UNITDIR"
+  cat > "$ANYTLS_RENEW_UNIT" <<EOF
+[Unit]
+Description=AnyTLS Let's Encrypt Certificate Auto-Renewal (ss-rust.sh)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '"\$1" --cron --home "\$2" --config-home "\$3" --cert-home "\$4" && chmod 0600 "\$5" "\$6"' _ ${acme_bin} ${ANYTLS_ACME_DIR} ${ANYTLS_ACME_CONFIG} ${ANYTLS_ACME_CERTS} ${ANYTLS_CRT} ${ANYTLS_KEY}
+EOF
+  cat > "$ANYTLS_RENEW_TIMER" <<EOF
+[Unit]
+Description=Daily AnyTLS Let's Encrypt Certificate Renewal Timer (ss-rust.sh)
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  if [[ $SKIP_SYSTEMD != "1" ]]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now "$ANYTLS_RENEW_TIMER_NAME" >/dev/null 2>&1 \
+      || note "启用自动续期定时器 ${ANYTLS_RENEW_TIMER_NAME} 失败，请手动检查 systemctl status ${ANYTLS_RENEW_TIMER_NAME}"
+  fi
+}
+
+anytls_remove_renew_timer() {
+  if [[ $SKIP_SYSTEMD != "1" ]]; then
+    systemctl disable --now "$ANYTLS_RENEW_TIMER_NAME" >/dev/null 2>&1 || true
+    systemctl stop "$ANYTLS_RENEW_UNIT_NAME" >/dev/null 2>&1 || true
+  fi
+  rm -f "$ANYTLS_RENEW_TIMER" "$ANYTLS_RENEW_UNIT"
+}
+
+anytls_issue_cf_cert() {
+  local domain=$1 cf_token=${2:-} cf_zone_id=${3:-} wildcard=${4:-0}
+  valid_sni "$domain" || die "无效的域名: ${domain}"
+  ensure_openssl
+  ensure_acme_sh
+
+  if [[ -z $cf_token && -n ${CF_Token:-} ]]; then
+    cf_token=$CF_Token
+  fi
+  if [[ -z $cf_zone_id && -n ${CF_Zone_ID:-} ]]; then
+    cf_zone_id=$CF_Zone_ID
+  fi
+  if [[ -n $cf_token ]]; then
+    [[ $cf_token != *[[:space:]]* && ! $cf_token =~ [[:cntrl:]] ]] \
+      || die "Cloudflare API Token 格式无效（不能包含空白或控制字符）."
+  elif ! anytls_has_saved_cf_token; then
+    die "请提供 Cloudflare API Token（交互输入、--cf-token 或环境变量 CF_Token）."
+  fi
+  if [[ -n $cf_zone_id ]]; then
+    [[ $cf_zone_id =~ ^[A-Za-z0-9]{16,64}$ ]] || die "Cloudflare Zone ID 格式无效."
+  fi
+
+  local acme_bin issue_args=() issue_rc=0 reload_cmd="true"
+  acme_bin=$(anytls_acme_exec)
+  issue_args=(
+    --issue --dns dns_cf --server letsencrypt
+    -d "$domain"
+  )
+  if [[ $wildcard == "1" ]]; then
+    issue_args+=(-d "*.${domain}")
+  fi
+  issue_args+=(
+    -k ec-256
+    --home "$ANYTLS_ACME_DIR"
+    --config-home "$ANYTLS_ACME_CONFIG"
+    --cert-home "$ANYTLS_ACME_CERTS"
+  )
+
+  info "正在通过 Cloudflare DNS-01 申请 Let's Encrypt 证书 (${domain}$([[ $wildcard == "1" ]] && printf ' + *.%s' "$domain"))..."
+  (
+    umask 077
+    [[ -n $cf_token ]] && export CF_Token="$cf_token"
+    [[ -n $cf_zone_id ]] && export CF_Zone_ID="$cf_zone_id"
+    "$acme_bin" "${issue_args[@]}"
+  ) || issue_rc=$?
+  # acme.sh 返回 2 表示证书尚未到期、跳过重复签发，属于正常状态
+  if (( issue_rc != 0 && issue_rc != 2 )); then
+    die "Cloudflare DNS-01 申请 Let's Encrypt 证书失败 (退出码 ${issue_rc})。请确认 CF Token 具有 Zone:DNS:Edit (建议含 Zone:Zone:Read) 权限且域名托管在 Cloudflare。"
+  fi
+
+  if [[ $SKIP_SYSTEMD != "1" ]]; then
+    reload_cmd="if systemctl is-active --quiet ${ANYTLS_UNIT_NAME}; then systemctl restart ${ANYTLS_UNIT_NAME}; fi"
+  fi
+  ensure_cfgdir
+  (
+    umask 077
+    "$acme_bin" --install-cert -d "$domain" --ecc \
+      --fullchain-file "$ANYTLS_CRT" \
+      --key-file "$ANYTLS_KEY" \
+      --reloadcmd "$reload_cmd" \
+      --home "$ANYTLS_ACME_DIR" \
+      --config-home "$ANYTLS_ACME_CONFIG" \
+      --cert-home "$ANYTLS_ACME_CERTS"
+  ) || die "安装 Let's Encrypt 证书到 ${ANYTLS_CRT} 失败."
+
+  chmod 0600 "$ANYTLS_CRT" "$ANYTLS_KEY"
+  openssl x509 -in "$ANYTLS_CRT" -noout -checkhost "$domain" >/dev/null 2>&1 \
+    || die "签发后的证书与域名 ${domain} 不匹配，请检查上方输出."
+  openssl pkey -in "$ANYTLS_KEY" -noout >/dev/null 2>&1 \
+    || die "签发后的私钥格式校验失败: ${ANYTLS_KEY}"
+  anytls_write_renew_timer
+  info "Let's Encrypt 证书已签发并启用每日自动续期 (${ANYTLS_RENEW_TIMER_NAME})."
+}
+
+anytls_renew_cert_now() {
+  proto_installed anytls || die "AnyTLS 尚未安装."
+  read_anytls_config
+  [[ $anytls_cert_mode == "acme-cf" ]] || die "当前 AnyTLS 未使用 Cloudflare ACME 自动证书模式 (当前: ${anytls_cert_mode})."
+  ensure_acme_sh
+  local acme_bin rc=0 enddate=""
+  acme_bin=$(anytls_acme_exec)
+  info "正在检查并按需续期 AnyTLS Let's Encrypt 证书 (${anytls_sni})..."
+  (
+    umask 077
+    "$acme_bin" --cron \
+      --home "$ANYTLS_ACME_DIR" \
+      --config-home "$ANYTLS_ACME_CONFIG" \
+      --cert-home "$ANYTLS_ACME_CERTS"
+  ) || rc=$?
+  (( rc == 0 )) || die "证书续期检查失败 (退出码 ${rc})."
+  [[ -f $ANYTLS_CRT && -f $ANYTLS_KEY ]] && chmod 0600 "$ANYTLS_CRT" "$ANYTLS_KEY"
+  enddate=$(openssl x509 -in "$ANYTLS_CRT" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true)
+  info "证书续期检查完成${enddate:+ (当前有效期至: ${enddate})}."
+}
+
 write_anytls_config() {
-  local port=$1 password=$2 sni=$3 crt=$4 key=$5 mode=$6 listen_ip
+  local port=$1 password=$2 sni=$3 crt=$4 key=$5 mode=$6 wildcard=${7:-0} listen_ip
   listen_ip=$(listen_addr_dual)
   write_secret_file "$ANYTLS_CFG" <<EOF
 {
@@ -2159,6 +2350,7 @@ write_anytls_config() {
 EOF
   write_secret_file "$ANYTLS_META" <<EOF
 CERT_MODE=${mode}
+ACME_WILDCARD=${wildcard}
 EOF
 }
 
@@ -2170,17 +2362,20 @@ read_anytls_config() {
   anytls_crt=$(json_read_str "$ANYTLS_CFG" '.inbounds[0].tls.certificate_path // empty' 'certificate_path')
   anytls_key=$(json_read_str "$ANYTLS_CFG" '.inbounds[0].tls.key_path // empty' 'key_path')
   anytls_cert_mode="self-signed"
+  anytls_acme_wildcard="0"
   if [[ -f $ANYTLS_META ]]; then
-    local m
-    m=$(sed -n 's/^CERT_MODE=//p' "$ANYTLS_META" | head -n1 | tr -d ' \r')
+    local m w
+    m=$(meta_get "$ANYTLS_META" CERT_MODE)
+    w=$(meta_get "$ANYTLS_META" ACME_WILDCARD)
     [[ -n $m ]] && anytls_cert_mode=$m
+    [[ -n $w ]] && anytls_acme_wildcard=$w
   elif [[ -n $anytls_crt && $anytls_crt != "$ANYTLS_CRT" ]]; then
     anytls_cert_mode="custom"
   fi
 }
 
 install_anytls_core() {
-  local port=$1 password=${2:-} sni=${3:-www.bing.com} cert_mode=${4:-self-signed} crt_path=${5:-$ANYTLS_CRT} key_path=${6:-$ANYTLS_KEY}
+  local port=$1 password=${2:-} sni=${3:-www.bing.com} cert_mode=${4:-self-signed} crt_path=${5:-$ANYTLS_CRT} key_path=${6:-$ANYTLS_KEY} cf_token=${7:-} cf_zone_id=${8:-} cf_wildcard=${9:-0}
   assert_port_available "$port" anytls
   [[ -z $sni ]] && sni="www.bing.com"
   valid_sni "$sni" || die "无效的 SNI 域名: ${sni}"
@@ -2190,6 +2385,7 @@ install_anytls_core() {
   ensure_anytls_binary
 
   if [[ $cert_mode == "self-signed" ]]; then
+    anytls_remove_renew_timer
     crt_path=$ANYTLS_CRT
     key_path=$ANYTLS_KEY
     if [[ -r $ANYTLS_CRT && -r $ANYTLS_KEY ]] \
@@ -2199,7 +2395,27 @@ install_anytls_core() {
     else
       generate_anytls_self_signed_cert "$sni"
     fi
+  elif [[ $cert_mode == "acme-cf" ]]; then
+    crt_path=$ANYTLS_CRT
+    key_path=$ANYTLS_KEY
+    local prev_mode="" prev_wc="0" need_issue=1
+    if [[ -f $ANYTLS_META ]]; then
+      prev_mode=$(meta_get "$ANYTLS_META" CERT_MODE)
+      prev_wc=$(meta_get "$ANYTLS_META" ACME_WILDCARD)
+    fi
+    if [[ -z $cf_token && $prev_mode == "acme-cf" && $prev_wc == "$cf_wildcard" ]] \
+      && [[ -r $ANYTLS_CRT && -r $ANYTLS_KEY ]] \
+      && openssl x509 -in "$ANYTLS_CRT" -noout -checkhost "$sni" >/dev/null 2>&1 \
+      && openssl pkey -in "$ANYTLS_KEY" -noout >/dev/null 2>&1; then
+      chmod 0600 "$ANYTLS_KEY" "$ANYTLS_CRT"
+      anytls_write_renew_timer
+      need_issue=0
+    fi
+    if (( need_issue == 1 )); then
+      anytls_issue_cf_cert "$sni" "$cf_token" "$cf_zone_id" "$cf_wildcard"
+    fi
   elif [[ $cert_mode == "custom" ]]; then
+    anytls_remove_renew_timer
     [[ -r $crt_path ]] || die "自定义证书文件不存在或不可读: ${crt_path}"
     [[ -r $key_path ]] || die "自定义私钥文件不存在或不可读: ${key_path}"
     openssl x509 -in "$crt_path" -noout >/dev/null 2>&1 || die "自定义证书文件格式无效: ${crt_path}"
@@ -2208,42 +2424,61 @@ install_anytls_core() {
     die "无效的证书模式: ${cert_mode}"
   fi
 
-  write_anytls_config "$port" "$password" "$sni" "$crt_path" "$key_path" "$cert_mode"
+  write_anytls_config "$port" "$password" "$sni" "$crt_path" "$key_path" "$cert_mode" "$cf_wildcard"
   "$ANYTLS_BIN" check -c "$ANYTLS_CFG" >/dev/null || die "AnyTLS 配置文件校验失败 (sing-box check)."
   write_systemd_unit "$ANYTLS_UNIT" "AnyTLS Proxy Service (sing-box)" "${ANYTLS_BIN} run -c ${ANYTLS_CFG}"
   firewall_open "$port" tcp
   systemd_apply_and_verify anytls "$port"
 
-  local fp
+  local fp enddate=""
   fp=$(cert_sha256_fp "$crt_path" || true)
+  enddate=$(openssl x509 -in "$crt_path" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true)
   hr
   echo -e " AnyTLS 已部署"
   echo -e " 端口：$(gn "$port")"
   echo -e " 密码：$(gn "$password")"
   echo -e " SNI ：$(gn "$sni")"
   echo -e " 证书：$(gn "$cert_mode") (${crt_path})"
-  [[ -n $fp ]] && echo -e " 指纹：$(gn "$fp")"
+  [[ -n $enddate ]] && echo -e " 有效：$(gn "$enddate")"
+  [[ $cert_mode == "acme-cf" ]] && echo -e " 续期：$(gn "已启用每日自动续期 (${ANYTLS_RENEW_TIMER_NAME})")"
+  [[ -n $fp && $cert_mode == "self-signed" ]] && echo -e " 指纹：$(gn "$fp")"
   hr
 }
 
 view_anytls() {
   proto_installed anytls || die "AnyTLS 尚未安装."
   read_anytls_config
-  local ipv4 ipv6 tag node fp insecure skip_verify
+  local ipv4 ipv6 tag node fp insecure skip_verify enddate="" issuer="" renew_st=""
   ipv4=$(get_ip4); ipv6=$(get_ip6); tag=$(node_tag); node="${tag}-AnyTLS"
   fp=$(cert_sha256_fp "$anytls_crt" || true)
-  if [[ $anytls_cert_mode == "custom" ]]; then
+  enddate=$(openssl x509 -in "$anytls_crt" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true)
+  issuer=$(openssl x509 -in "$anytls_crt" -noout -issuer 2>/dev/null | sed 's/^issuer=//' || true)
+  if [[ $anytls_cert_mode == "custom" || $anytls_cert_mode == "acme-cf" ]]; then
     insecure=0
     skip_verify=false
   else
     insecure=1
     skip_verify=true
   fi
-  local p_enc s_enc t_enc t6_enc
+  if [[ $anytls_cert_mode == "acme-cf" ]]; then
+    if [[ $SKIP_SYSTEMD == "1" ]]; then
+      renew_st="已配置 (${ANYTLS_RENEW_TIMER_NAME})"
+    elif systemctl is-active --quiet "$ANYTLS_RENEW_TIMER_NAME" 2>/dev/null; then
+      renew_st="已启用 (${ANYTLS_RENEW_TIMER_NAME} 运行中)"
+    else
+      renew_st="未运行 (${ANYTLS_RENEW_TIMER_NAME})"
+    fi
+  fi
+  local p_enc s_enc t_enc t6_enc primary_host
   p_enc=$(urlencode "$anytls_pass")
   s_enc=$(urlencode "$anytls_sni")
   t_enc=$(urlencode "$node")
   t6_enc=$(urlencode "${node}-v6")
+  primary_host=$ipv4
+  [[ $primary_host == IPv4_Error ]] && primary_host=$ipv6
+  if [[ $anytls_cert_mode == "acme-cf" ]]; then
+    primary_host=$anytls_sni
+  fi
 
   echo && echo -e "$(cn "AnyTLS 配置：")"
   echo "————————————————————————————————————————"
@@ -2253,40 +2488,67 @@ view_anytls() {
   echo -e " 密码：$(gn "$anytls_pass")"
   echo -e " SNI ：$(gn "$anytls_sni")"
   echo -e " 证书：$(gn "$anytls_cert_mode") (${anytls_crt})"
-  [[ -n $fp ]] && echo -e " SHA-256 指纹：$(gn "$fp")"
+  [[ -n $issuer ]] && echo -e " 签发者：$(gn "$issuer")"
+  [[ -n $enddate ]] && echo -e " 有效期至：$(gn "$enddate")"
+  [[ -n $renew_st ]] && echo -e " 自动续期：$(gn "$renew_st")"
+  [[ -n $fp && $anytls_cert_mode == "self-signed" ]] && echo -e " SHA-256 指纹：$(gn "$fp")"
   echo "————————————————————————————————————————"
   echo -e "$(yn "URI 分享链接：")"
+  if [[ $anytls_cert_mode == "acme-cf" ]]; then
+    echo " anytls://${p_enc}@${anytls_sni}:${anytls_port}/?sni=${s_enc}&insecure=0#${t_enc}"
+  fi
   [[ $ipv4 != IPv4_Error ]] && echo " anytls://${p_enc}@$(uri_host "$ipv4"):${anytls_port}/?sni=${s_enc}&insecure=${insecure}#${t_enc}"
   [[ $ipv6 != IPv6_Error ]] && echo " anytls://${p_enc}@$(uri_host "$ipv6"):${anytls_port}/?sni=${s_enc}&insecure=${insecure}#${t6_enc}"
   echo "————————————————————————————————————————"
-  echo -e "$(yn "Surge 配置 (推荐证书指纹锁定)：")"
-  if [[ -n $fp ]]; then
-    [[ $ipv4 != IPv4_Error ]] && echo "${node} = anytls, ${ipv4}, ${anytls_port}, password=${anytls_pass}, sni=${anytls_sni}, server-cert-fingerprint-sha256=${fp}, reuse=true"
-    [[ $ipv6 != IPv6_Error ]] && echo "${node}-v6 = anytls, ${ipv6}, ${anytls_port}, password=${anytls_pass}, sni=${anytls_sni}, server-cert-fingerprint-sha256=${fp}, reuse=true"
+  if [[ $anytls_cert_mode == "acme-cf" || $anytls_cert_mode == "custom" ]]; then
+    echo -e "$(yn "Surge 配置 (正规 CA 校验，支持证书自动续期)：")"
+    if [[ $anytls_cert_mode == "acme-cf" ]]; then
+      echo "${node} = anytls, ${anytls_sni}, ${anytls_port}, password=${anytls_pass}, sni=${anytls_sni}, skip-cert-verify=false, reuse=true"
+    else
+      [[ $ipv4 != IPv4_Error ]] && echo "${node} = anytls, ${ipv4}, ${anytls_port}, password=${anytls_pass}, sni=${anytls_sni}, skip-cert-verify=false, reuse=true"
+      [[ $ipv6 != IPv6_Error ]] && echo "${node}-v6 = anytls, ${ipv6}, ${anytls_port}, password=${anytls_pass}, sni=${anytls_sni}, skip-cert-verify=false, reuse=true"
+    fi
+  else
+    echo -e "$(yn "Surge 配置 (推荐证书指纹锁定)：")"
+    if [[ -n $fp ]]; then
+      [[ $ipv4 != IPv4_Error ]] && echo "${node} = anytls, ${ipv4}, ${anytls_port}, password=${anytls_pass}, sni=${anytls_sni}, server-cert-fingerprint-sha256=${fp}, reuse=true"
+      [[ $ipv6 != IPv6_Error ]] && echo "${node}-v6 = anytls, ${ipv6}, ${anytls_port}, password=${anytls_pass}, sni=${anytls_sni}, server-cert-fingerprint-sha256=${fp}, reuse=true"
+    fi
+    echo -e "$(yn "Surge 配置 (skip-cert-verify 备选)：")"
+    [[ $ipv4 != IPv4_Error ]] && echo "${node}-SkipVerify = anytls, ${ipv4}, ${anytls_port}, password=${anytls_pass}, sni=${anytls_sni}, skip-cert-verify=${skip_verify}, reuse=true"
+    [[ $ipv6 != IPv6_Error ]] && echo "${node}-v6-SkipVerify = anytls, ${ipv6}, ${anytls_port}, password=${anytls_pass}, sni=${anytls_sni}, skip-cert-verify=${skip_verify}, reuse=true"
   fi
-  echo -e "$(yn "Surge 配置 (skip-cert-verify 备选)：")"
-  [[ $ipv4 != IPv4_Error ]] && echo "${node}-SkipVerify = anytls, ${ipv4}, ${anytls_port}, password=${anytls_pass}, sni=${anytls_sni}, skip-cert-verify=${skip_verify}, reuse=true"
-  [[ $ipv6 != IPv6_Error ]] && echo "${node}-v6-SkipVerify = anytls, ${ipv6}, ${anytls_port}, password=${anytls_pass}, sni=${anytls_sni}, skip-cert-verify=${skip_verify}, reuse=true"
   echo "————————————————————————————————————————"
   echo -e "$(yn "Clash (Mihomo) YAML：")"
-  local clash_ip=$ipv4; [[ $clash_ip == IPv4_Error ]] && clash_ip=$ipv6
-  cat <<EOF
+  if [[ $anytls_cert_mode == "acme-cf" || $anytls_cert_mode == "custom" ]]; then
+    cat <<EOF
 - name: "${node}"
   type: anytls
-  server: ${clash_ip}
+  server: ${primary_host}
+  port: ${anytls_port}
+  password: "${anytls_pass}"
+  sni: ${anytls_sni}
+  skip-cert-verify: false
+EOF
+  else
+    cat <<EOF
+- name: "${node}"
+  type: anytls
+  server: ${primary_host}
   port: ${anytls_port}
   password: "${anytls_pass}"
   sni: ${anytls_sni}
   skip-cert-verify: ${skip_verify}
   fingerprint: ${fp}
 EOF
+  fi
   echo "————————————————————————————————————————"
   echo -e "$(yn "Sing-box Outbound JSON：")"
   cat <<EOF
 {
   "type": "anytls",
   "tag": "${node}",
-  "server": "${clash_ip}",
+  "server": "${primary_host}",
   "server_port": ${anytls_port},
   "password": "${anytls_pass}",
   "tls": {
@@ -3890,7 +4152,9 @@ uninstall_proto() {
       if [[ $SKIP_SYSTEMD != "1" ]]; then
         systemctl disable --now "$unit" >/dev/null 2>&1 || true
       fi
+      anytls_remove_renew_timer
       rm -f "$unit_file" "$ANYTLS_CFG" "$ANYTLS_CRT" "$ANYTLS_KEY" "$ANYTLS_META"
+      rm -rf "$ANYTLS_ACME_DIR"
       cleanup_shared_anytls_binary_if_unused
       ;;
     wg)
@@ -3935,11 +4199,11 @@ uninstall_all() {
   done
   if [[ $SKIP_SYSTEMD != "1" ]]; then
     [[ -x $OVPN_NAT_SCRIPT ]] && "$OVPN_NAT_SCRIPT" down >/dev/null 2>&1 || true
-    systemctl disable --now "$WG_KERNEL_UNIT_NAME" "$WG_USERSPACE_UNIT_NAME" >/dev/null 2>&1 || true
+    systemctl disable --now "$WG_KERNEL_UNIT_NAME" "$WG_USERSPACE_UNIT_NAME" "$ANYTLS_RENEW_TIMER_NAME" >/dev/null 2>&1 || true
     rm -f "$WG_SYSCTL_FILE" "$OVPN_SYSCTL_FILE"
     command -v sysctl >/dev/null 2>&1 && sysctl --system >/dev/null 2>&1 || true
   fi
-  rm -f "$WG_USERSPACE_UNIT" "$WG_KERNEL_CFG"
+  rm -f "$WG_USERSPACE_UNIT" "$WG_KERNEL_CFG" "$ANYTLS_RENEW_UNIT" "$ANYTLS_RENEW_TIMER"
   [[ $WG_SYSCONFDIR != "/etc/wireguard" ]] && { rmdir "$WG_SYSCONFDIR" 2>/dev/null || true; }
   rm -f "$SS_BIN_SVC" "$SS_BIN_LEGACY" "$SS_BIN_SERVER" "$SS_BIN_LOCAL" "$SNELL_BIN" "$ANYTLS_BIN"
   rm -rf "$CFGDIR"
@@ -5078,38 +5342,102 @@ prompt_anytls_password() {
 }
 
 prompt_anytls_sni_and_cert() {
+  local def_sni="www.bing.com" def_cert="1"
+  if proto_installed anytls; then
+    local cur_sni
+    cur_sni=$(json_read_str "$ANYTLS_CFG" '.inbounds[0].tls.server_name // empty' 'server_name' 2>/dev/null || true)
+    [[ -n $cur_sni ]] && def_sni=$cur_sni
+  fi
   while true; do
-    echo -e "请输入 AnyTLS 伪装域名 / SNI"
-    read -r -e -p "(默认：www.bing.com)：" input_anytls_sni
-    [[ -z $input_anytls_sni ]] && input_anytls_sni="www.bing.com"
+    echo -e "请输入 AnyTLS 域名 / SNI (自有域名请先在 Cloudflare 添加灰云 DNS only A 记录指向本机)"
+    read -r -e -p "(默认：${def_sni})：" input_anytls_sni
+    [[ -z $input_anytls_sni ]] && input_anytls_sni=$def_sni
     if valid_sni "$input_anytls_sni"; then
       break
     fi
     echo -e "${RED}无效域名，请重新输入。${RESET}"
   done
-  hr
-  echo -e "请选择 TLS 证书模式："
-  echo -e " $(gn "1.") 自动生成 10 年自签 ECDSA 证书 $(gn "(默认/无需域名)")"
-  echo -e " $(gn "2.") 指定已有证书与私钥文件路径"
-  hr
-  read -r -e -p "(默认：1. 自动自签)：" cert_choice
-  if [[ ${cert_choice:-1} == "2" ]]; then
-    input_anytls_cert_mode="custom"
-    while true; do
-      read -r -e -p "请输入证书文件完整路径 (.crt/.pem)：" input_anytls_crt
-      [[ -r $input_anytls_crt ]] && break
-      echo -e "${RED}文件不存在或不可读。${RESET}"
-    done
-    while true; do
-      read -r -e -p "请输入私钥文件完整路径 (.key)：" input_anytls_key
-      [[ -r $input_anytls_key ]] && break
-      echo -e "${RED}文件不存在或不可读。${RESET}"
-    done
-  else
-    input_anytls_cert_mode="self-signed"
-    input_anytls_crt="$ANYTLS_CRT"
-    input_anytls_key="$ANYTLS_KEY"
-  fi
+  [[ $input_anytls_sni != "www.bing.com" ]] && def_cert="2"
+  input_anytls_cf_token=""
+  input_anytls_cf_zone_id=""
+  input_anytls_cf_wildcard="0"
+  while true; do
+    hr
+    echo -e "请选择 TLS 证书模式："
+    echo -e " $(gn "1.") 自动生成 10 年自签 ECDSA 证书 (无需域名)"
+    echo -e " $(gn "2.") Cloudflare DNS-01 自动申请 Let's Encrypt 证书并每日自动续期 $(gn "(推荐自有域名)")"
+    echo -e " $(gn "3.") 指定已有证书与私钥文件路径"
+    hr
+    read -r -e -p "(默认：${def_cert})：" cert_choice
+    case "${cert_choice:-$def_cert}" in
+      1)
+        input_anytls_cert_mode="self-signed"
+        input_anytls_crt="$ANYTLS_CRT"
+        input_anytls_key="$ANYTLS_KEY"
+        return 0
+        ;;
+      2)
+        input_anytls_cert_mode="acme-cf"
+        input_anytls_crt="$ANYTLS_CRT"
+        input_anytls_key="$ANYTLS_KEY"
+        local has_saved=0
+        anytls_has_saved_cf_token && has_saved=1
+        while true; do
+          if (( has_saved == 1 )); then
+            echo -e "请输入 Cloudflare API Token (需要 Zone:DNS:Edit，建议含 Zone:Zone:Read；留空复用已保存的 Token)"
+            read -r -s -p "CF API Token (输入不回显，直接回车复用)：" input_anytls_cf_token
+            echo
+            if [[ -z $input_anytls_cf_token ]]; then
+              info "将复用已保存的 Cloudflare API Token。"
+              break
+            fi
+          else
+            echo -e "请输入 Cloudflare API Token (需要 Zone:DNS:Edit，建议含 Zone:Zone:Read)"
+            read -r -s -p "CF API Token (输入不回显)：" input_anytls_cf_token
+            echo
+          fi
+          if [[ -n $input_anytls_cf_token && $input_anytls_cf_token != *[[:space:]]* && ! $input_anytls_cf_token =~ [[:cntrl:]] ]]; then
+            local tlen=${#input_anytls_cf_token}
+            if (( tlen >= 10 )); then
+              info "已接收 CF API Token (${input_anytls_cf_token:0:4}...${input_anytls_cf_token: -4})。"
+            else
+              info "已接收 CF API Token。"
+            fi
+            break
+          fi
+          echo -e "${RED}CF API Token 不能为空且不能包含空白或控制字符。${RESET}"
+        done
+        local wc_ch=""
+        read -r -e -p "是否同时签发泛域名 *.${input_anytls_sni} (适合多台节点复用)？ [y/N]：" wc_ch
+        [[ ${wc_ch:-n} =~ ^[Yy]$ ]] && input_anytls_cf_wildcard="1"
+        while true; do
+          read -r -e -p "Cloudflare Zone ID (可选；若 Token 已有 Zone:Read 权限直接回车跳过)：" input_anytls_cf_zone_id
+          if [[ -z $input_anytls_cf_zone_id || $input_anytls_cf_zone_id =~ ^[A-Za-z0-9]{16,64}$ ]]; then
+            break
+          fi
+          echo -e "${RED}Zone ID 格式无效，应为 16-64 位字母数字，或直接回车跳过。${RESET}"
+        done
+        return 0
+        ;;
+      3)
+        input_anytls_cert_mode="custom"
+        while true; do
+          read -r -e -p "请输入证书文件完整路径 (.crt/.pem)：" input_anytls_crt
+          [[ -r $input_anytls_crt ]] && break
+          echo -e "${RED}文件不存在或不可读。${RESET}"
+        done
+        while true; do
+          read -r -e -p "请输入私钥文件完整路径 (.key)：" input_anytls_key
+          [[ -r $input_anytls_key ]] && break
+          echo -e "${RED}文件不存在或不可读。${RESET}"
+        done
+        return 0
+        ;;
+      *)
+        echo -e "${RED}输入错误，请输入 1、2 或 3。${RESET}"
+        ;;
+    esac
+  done
 }
 
 wizard_install_anytls() {
@@ -5117,7 +5445,9 @@ wizard_install_anytls() {
   prompt_port_for anytls
   prompt_anytls_password
   prompt_anytls_sni_and_cert
-  install_anytls_core "$input_port" "$input_anytls_pass" "$input_anytls_sni" "$input_anytls_cert_mode" "$input_anytls_crt" "$input_anytls_key"
+  install_anytls_core "$input_port" "$input_anytls_pass" "$input_anytls_sni" \
+    "$input_anytls_cert_mode" "$input_anytls_crt" "$input_anytls_key" \
+    "$input_anytls_cf_token" "$input_anytls_cf_zone_id" "$input_anytls_cf_wildcard"
   view_anytls
 }
 
@@ -5453,13 +5783,15 @@ config_menu() {
       echo -e " $(gn "2.") 修改 密码"
       echo -e " $(gn "3.") 修改 SNI 与 TLS 证书 (${anytls_sni} / ${anytls_cert_mode})"
       echo -e " $(gn "4.") 修改 全部配置"
+      [[ $anytls_cert_mode == "acme-cf" ]] && echo -e " $(gn "5.") 立即检查/续期 Let's Encrypt 证书"
       hr
       read -r -e -p "(默认：取消)：" ch
       case "${ch:-}" in
-        1) prompt_port_for anytls; install_anytls_core "$input_port" "$anytls_pass" "$anytls_sni" "$anytls_cert_mode" "$anytls_crt" "$anytls_key" ;;
-        2) prompt_anytls_password; install_anytls_core "$anytls_port" "$input_anytls_pass" "$anytls_sni" "$anytls_cert_mode" "$anytls_crt" "$anytls_key" ;;
-        3) prompt_anytls_sni_and_cert; install_anytls_core "$anytls_port" "$anytls_pass" "$input_anytls_sni" "$input_anytls_cert_mode" "$input_anytls_crt" "$input_anytls_key" ;;
+        1) prompt_port_for anytls; install_anytls_core "$input_port" "$anytls_pass" "$anytls_sni" "$anytls_cert_mode" "$anytls_crt" "$anytls_key" "" "" "$anytls_acme_wildcard" ;;
+        2) prompt_anytls_password; install_anytls_core "$anytls_port" "$input_anytls_pass" "$anytls_sni" "$anytls_cert_mode" "$anytls_crt" "$anytls_key" "" "" "$anytls_acme_wildcard" ;;
+        3) prompt_anytls_sni_and_cert; install_anytls_core "$anytls_port" "$anytls_pass" "$input_anytls_sni" "$input_anytls_cert_mode" "$input_anytls_crt" "$input_anytls_key" "$input_anytls_cf_token" "$input_anytls_cf_zone_id" "$input_anytls_cf_wildcard" ;;
         4) wizard_install_anytls ;;
+        5) [[ $anytls_cert_mode == "acme-cf" ]] && anytls_renew_cert_now || echo "已取消..." ;;
         *) echo "已取消..." ;;
       esac
       ;;
@@ -5610,7 +5942,7 @@ legacy_path() {
 
 legacy_is_managed_unit() {
   case "$1" in
-    "$SS_UNIT_NAME"|"$SOCKS_UNIT_NAME"|"$SNELL_UNIT_NAME"|"$ANYTLS_UNIT_NAME"|"$WG_USERSPACE_UNIT_NAME"|"$WG_KERNEL_UNIT_NAME"|"$OVPN_UNIT_NAME")
+    "$SS_UNIT_NAME"|"$SOCKS_UNIT_NAME"|"$SNELL_UNIT_NAME"|"$ANYTLS_UNIT_NAME"|"$ANYTLS_RENEW_UNIT_NAME"|"$WG_USERSPACE_UNIT_NAME"|"$WG_KERNEL_UNIT_NAME"|"$OVPN_UNIT_NAME")
       return 0 ;;
     *)
       return 1 ;;
@@ -7123,7 +7455,7 @@ start_menu() {
  $(gn " 1.") 安装 Shadowsocks / SS2022
  $(gn " 2.") 安装 SOCKS5 (强制用户名密码认证)
  $(gn " 3.") 安装 Snell (默认 v6，可选 v5)
- $(gn " 4.") 安装 AnyTLS (sing-box 内核)
+ $(gn " 4.") 安装 AnyTLS (sing-box 内核，支持自签或 CF 自动申请 Let's Encrypt 证书)
  $(gn " 5.") 安装 WireGuard (自动内核优先 + 静态回退)
  $(gn " 6.") 安装 OpenVPN (内置 PKI + 多客户端 .ovpn，可选 UDP/TCP)
  $(gn " 7.") 一键安装全部 6 协议
@@ -7185,7 +7517,9 @@ ss-rust.sh v${SH_VER} - 多协议代理一键管理脚本 (SS/SS2022, SOCKS5, Sn
                                             非交互安装 Shadowsocks / SS2022
   ./ss-rust.sh socks [port] [user] [pass]   非交互安装 SOCKS5 (强制 RFC 1929 认证；省略账密自动生成)
   ./ss-rust.sh snell [port] [psk] [version] 非交互安装 Snell (version: 6 或 5，默认 6)
-  ./ss-rust.sh anytls [port] [pass] [sni]   非交互安装 AnyTLS (默认 10 年自签证书，SNI 默认 www.bing.com)
+  ./ss-rust.sh anytls [port] [pass] [sni] [--acme-cf] [--cf-token <token>] [--cf-zone-id <id>] [--wildcard]
+                                            非交互安装 AnyTLS (默认 10 年自签证书；传 --acme-cf / --cf-token 或 CF_Token 环境变量可走 Cloudflare DNS-01 自动申请并续期 Let's Encrypt 证书)
+  ./ss-rust.sh anytls-renew                 手动检查并按需续期 AnyTLS Let's Encrypt 证书
   ./ss-rust.sh wg [port] [peer_name] [mtu]  非交互安装 WireGuard (默认端口 51820/udp, peer1, MTU 1280)
   ./ss-rust.sh wg-add [peer_name]           新增 WireGuard Peer (省略名称自动编号 peer2/peer3...) 并打印配置
   ./ss-rust.sh wg-del <peer_name>           删除并吊销指定 WireGuard Peer (至少保留 1 个)
@@ -7218,7 +7552,7 @@ Shadowsocks 支持加密 (6 种):
   SS_RUST_SKIP_SYSTEMD=1, SS_RUST_SKIP_FIREWALL=1,
   SS_RUST_PUBLIC_IPV4, SS_RUST_PUBLIC_IPV6,
   SS_RUST_WG_BACKEND (auto|kernel|userspace), SS_RUST_WG_SYSCONFDIR,
-  SS_RUST_OVPN_BIN,
+  SS_RUST_OVPN_BIN, SS_RUST_ACME_BIN, CF_Token, CF_Zone_ID,
   SS_RUST_OFFLINE_FALLBACK=1, SS_RUST_UPSTREAM_TIMEOUT, SS_RUST_LEGACY_ROOT
 EOF
 }
@@ -7271,9 +7605,62 @@ if [[ $# -gt 0 ]]; then
       ;;
     anytls)
       check_legacy_conflict_for_proto anytls 0
-      an_port=$(choose_cli_port anytls "${1:-}")
-      install_anytls_core "$an_port" "${2:-}" "${3:-www.bing.com}"
+      an_pos_args=()
+      an_cert_mode="self-signed"
+      an_cf_token=""
+      an_cf_zone_id=""
+      an_cf_wildcard="0"
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --acme-cf)
+            an_cert_mode="acme-cf"
+            shift
+            ;;
+          --cf-token)
+            [[ $# -ge 2 ]] || die "参数 $1 需要指定 Cloudflare API Token."
+            an_cert_mode="acme-cf"
+            an_cf_token=$2
+            shift 2
+            ;;
+          --cf-token=*)
+            an_cert_mode="acme-cf"
+            an_cf_token=${1#--cf-token=}
+            shift
+            ;;
+          --cf-zone-id)
+            [[ $# -ge 2 ]] || die "参数 $1 需要指定 Cloudflare Zone ID."
+            an_cf_zone_id=$2
+            shift 2
+            ;;
+          --cf-zone-id=*)
+            an_cf_zone_id=${1#--cf-zone-id=}
+            shift
+            ;;
+          --wildcard)
+            an_cf_wildcard="1"
+            shift
+            ;;
+          --*)
+            die "未知 AnyTLS 参数: $1 (用法: ./ss-rust.sh anytls [port] [pass] [sni] [--acme-cf] [--cf-token <token>] [--cf-zone-id <id>] [--wildcard])"
+            ;;
+          *)
+            an_pos_args+=("$1")
+            shift
+            ;;
+        esac
+      done
+      (( ${#an_pos_args[@]} <= 3 )) || die "AnyTLS 参数过多 (用法: ./ss-rust.sh anytls [port] [pass] [sni] [--acme-cf] [--cf-token <token>] [--cf-zone-id <id>] [--wildcard])."
+      an_port=$(choose_cli_port anytls "${an_pos_args[0]:-}")
+      an_pass=${an_pos_args[1]:-}
+      an_sni=${an_pos_args[2]:-www.bing.com}
+      if [[ $an_cert_mode == "acme-cf" && $an_sni == "www.bing.com" ]]; then
+        die "使用 Cloudflare DNS-01 自动申请证书时，请提供你自己的域名 (例如: ./ss-rust.sh anytls 8443 \"\" cccooo.co --acme-cf)."
+      fi
+      install_anytls_core "$an_port" "$an_pass" "$an_sni" "$an_cert_mode" "$ANYTLS_CRT" "$ANYTLS_KEY" "$an_cf_token" "$an_cf_zone_id" "$an_cf_wildcard"
       view_anytls
+      ;;
+    anytls-renew)
+      anytls_renew_cert_now
       ;;
     wg)
       check_legacy_conflict_for_proto wg 0
