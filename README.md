@@ -153,7 +153,7 @@ CF_Token="YOUR_CF_API_TOKEN" ./ss-rust.sh anytls 8443 "" example.com --acme-cf -
 
 ### 4. AnyTLS
 
-- Downloads official `SagerNet/sing-box` Linux release (fallback `v1.14.9`, with GitHub redirect rate-limit fallback and release SHA-256 verification when available) and installs it strictly as `/usr/local/bin/ss-rust-anytls` so it never conflicts with a system `sing-box` binary.
+- Downloads official `SagerNet/sing-box` Linux release (fallback `v1.14.10`, with GitHub redirect rate-limit fallback and release SHA-256 verification when available) and installs it strictly as `/usr/local/bin/ss-rust-anytls` so it never conflicts with a system `sing-box` binary.
 - **3 TLS certificate modes**:
   1. **Self-signed (zero-domain default)**: Generates a 10-year self-signed ECDSA P-256 certificate (`/etc/ss-rust/anytls.crt` & `/etc/ss-rust/anytls.key`) for the configured SNI (default `www.bing.com`) and computes its 64-char SHA-256 DER fingerprint.
   2. **Cloudflare DNS-01 Let's Encrypt (`acme-cf`, recommended for own domains)**: Installs isolated `acme.sh` under `/etc/ss-rust/acme` (`0700`), issues an EC-384 Let's Encrypt certificate (single domain or `+ *.domain` wildcard) via Cloudflare DNS-01 without touching ports 80/443, and enables a daily systemd timer (`ss-rust-anytls-renew.timer`) that auto-renews and restarts `ss-rust-anytls.service`.
