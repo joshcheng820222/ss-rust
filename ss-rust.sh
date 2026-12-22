@@ -3,7 +3,7 @@
 # 基于 musl / 静态编译二进制，兼容各类 Debian / Ubuntu 发行版，无需高版本 glibc。
 set -euo pipefail
 
-SH_VER="2.4.0"
+SH_VER="2.4.1"
 SELF_URL="https://raw.githubusercontent.com/joshcheng820222/ss-rust/master/ss-rust.sh"
 SELF_API_URL="https://api.github.com/repos/joshcheng820222/ss-rust/contents/ss-rust.sh?ref=master"
 
@@ -2237,7 +2237,7 @@ anytls_issue_cf_cert() {
     issue_args+=(-d "*.${domain}")
   fi
   issue_args+=(
-    -k ec-256
+    -k ec-384
     --home "$ANYTLS_ACME_DIR"
     --config-home "$ANYTLS_ACME_CONFIG"
     --cert-home "$ANYTLS_ACME_CERTS"

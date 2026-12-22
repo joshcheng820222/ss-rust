@@ -1,4 +1,4 @@
-# ss-rust.sh (v2.4.0 Multi-Protocol Installer)
+# ss-rust.sh (v2.4.1 Multi-Protocol Installer)
 
 Production-oriented one-click installer and lifecycle manager for **6 isolated, coexisting proxy & VPN protocols** on Debian and Ubuntu (`x86_64` / `aarch64`), powered by musl / static binaries that work regardless of host `glibc` version (avoiding `GLIBC_2.38 not found` errors on Debian 12 and older systems).
 
@@ -156,7 +156,7 @@ CF_Token="YOUR_CF_API_TOKEN" ./ss-rust.sh anytls 8443 "" example.com --acme-cf -
 - Downloads official `SagerNet/sing-box` Linux release (fallback `v1.14.9`, with GitHub redirect rate-limit fallback and release SHA-256 verification when available) and installs it strictly as `/usr/local/bin/ss-rust-anytls` so it never conflicts with a system `sing-box` binary.
 - **3 TLS certificate modes**:
   1. **Self-signed (zero-domain default)**: Generates a 10-year self-signed ECDSA P-256 certificate (`/etc/ss-rust/anytls.crt` & `/etc/ss-rust/anytls.key`) for the configured SNI (default `www.bing.com`) and computes its 64-char SHA-256 DER fingerprint.
-  2. **Cloudflare DNS-01 Let's Encrypt (`acme-cf`, recommended for own domains)**: Installs isolated `acme.sh` under `/etc/ss-rust/acme` (`0700`), issues an EC-256 Let's Encrypt certificate (single domain or `+ *.domain` wildcard) via Cloudflare DNS-01 without touching ports 80/443, and enables a daily systemd timer (`ss-rust-anytls-renew.timer`) that auto-renews and restarts `ss-rust-anytls.service`.
+  2. **Cloudflare DNS-01 Let's Encrypt (`acme-cf`, recommended for own domains)**: Installs isolated `acme.sh` under `/etc/ss-rust/acme` (`0700`), issues an EC-384 Let's Encrypt certificate (single domain or `+ *.domain` wildcard) via Cloudflare DNS-01 without touching ports 80/443, and enables a daily systemd timer (`ss-rust-anytls-renew.timer`) that auto-renews and restarts `ss-rust-anytls.service`.
   3. **Custom certificate (`custom`)**: Points to existing certificate and key paths.
 - Validates every generated `/etc/ss-rust/anytls.json` with `ss-rust-anytls check -c` before starting systemd.
 - **Outputs**: `anytls://` share URIs, Surge line, Clash (Mihomo) YAML snippet, and `sing-box` outbound JSON snippet. For `acme-cf` / `custom` certificates, clients are automatically configured with `insecure=0` / `skip-cert-verify=false` and without leaf fingerprint pinning so automatic certificate renewals never break clients; for `self-signed` certificates, Surge uses MITM-safe `server-cert-fingerprint-sha256=<fp>` pinning.
