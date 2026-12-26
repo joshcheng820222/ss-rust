@@ -3,7 +3,7 @@
 # 基于 musl / 静态编译二进制，兼容各类 Debian / Ubuntu 发行版，无需高版本 glibc。
 set -euo pipefail
 
-SH_VER="2.4.1"
+SH_VER="2.4.2"
 SELF_URL="https://raw.githubusercontent.com/joshcheng820222/ss-rust/master/ss-rust.sh"
 SELF_API_URL="https://api.github.com/repos/joshcheng820222/ss-rust/contents/ss-rust.sh?ref=master"
 
@@ -6092,6 +6092,16 @@ legacy_unit_name_allowed() {
   esac
 }
 
+legacy_unit_owned_by_dpkg() {
+  local u=$1 p1="/lib/systemd/system/${1}" p2="/usr/lib/systemd/system/${1}"
+  [[ -n $u && $u != */* ]] || return 0
+  [[ -z $LEGACY_ROOT && $SKIP_SYSTEMD != "1" ]] || return 1
+  command -v dpkg >/dev/null 2>&1 || return 0
+  dpkg -S "$p1" >/dev/null 2>&1 && return 0
+  dpkg -S "$p2" >/dev/null 2>&1 && return 0
+  return 1
+}
+
 legacy_rel_owned_by_component() {
   local comp_id=$1 kind=$2 rel=$3 allow_legacy_ss_cfg=${4:-0}
   if [[ $kind == "dir" ]]; then
@@ -6128,12 +6138,23 @@ legacy_rel_owned_by_component() {
   case "$rel" in
     /etc/systemd/system/multi-user.target.wants/*.service)
       local u=${rel#/etc/systemd/system/multi-user.target.wants/}
+      [[ $u != */* ]] || return 1
       legacy_unit_name_allowed_for_component "$u" "$comp_id" "$allow_legacy_ss_cfg"
       return $?
       ;;
     /etc/systemd/system/*.service)
       local u=${rel#/etc/systemd/system/}
+      [[ $u != */* ]] || return 1
       legacy_unit_name_allowed_for_component "$u" "$comp_id" "$allow_legacy_ss_cfg"
+      return $?
+      ;;
+    /lib/systemd/system/*.service|/usr/lib/systemd/system/*.service)
+      local u
+      u=$(basename -- "$rel")
+      [[ $rel == "/lib/systemd/system/${u}" || $rel == "/usr/lib/systemd/system/${u}" ]] || return 1
+      [[ $u != "openvpn.service" && $u != *@.service ]] || return 1
+      legacy_unit_name_allowed_for_component "$u" "$comp_id" "$allow_legacy_ss_cfg" || return 1
+      ! legacy_unit_owned_by_dpkg "$u"
       return $?
       ;;
   esac
@@ -6252,11 +6273,21 @@ legacy_path_allowed_for_deletion() {
     case "$rel" in
       /etc/systemd/system/multi-user.target.wants/*.service)
         local u=${rel#/etc/systemd/system/multi-user.target.wants/}
-        legacy_unit_name_allowed "$u" "$allow_legacy_ss_cfg" && allowed=1
+        [[ $u != */* ]] && legacy_unit_name_allowed "$u" "$allow_legacy_ss_cfg" && allowed=1
         ;;
       /etc/systemd/system/*.service)
         local u=${rel#/etc/systemd/system/}
-        legacy_unit_name_allowed "$u" "$allow_legacy_ss_cfg" && allowed=1
+        [[ $u != */* ]] && legacy_unit_name_allowed "$u" "$allow_legacy_ss_cfg" && allowed=1
+        ;;
+      /lib/systemd/system/*.service|/usr/lib/systemd/system/*.service)
+        local u
+        u=$(basename -- "$rel")
+        if [[ ( $rel == "/lib/systemd/system/${u}" || $rel == "/usr/lib/systemd/system/${u}" ) \
+          && $u != "openvpn.service" && $u != *@.service ]] \
+          && legacy_unit_name_allowed "$u" "$allow_legacy_ss_cfg" \
+          && ! legacy_unit_owned_by_dpkg "$u"; then
+          allowed=1
+        fi
         ;;
       /etc/wireguard/*.conf)
         local wg_base=${rel#/etc/wireguard/}
@@ -6340,8 +6371,14 @@ legacy_path_allowed_for_deletion() {
   fi
 
   if [[ -z $LEGACY_ROOT && $SKIP_SYSTEMD != "1" ]] && [[ $rel == /usr/* || $rel == /bin/* || $rel == /sbin/* || $rel == /lib/* ]]; then
-    if command -v dpkg >/dev/null 2>&1 && dpkg -S "$canon_full" >/dev/null 2>&1; then
-      return 1
+    if command -v dpkg >/dev/null 2>&1; then
+      if dpkg -S "$canon_full" >/dev/null 2>&1 || dpkg -S "$rel" >/dev/null 2>&1; then
+        return 1
+      fi
+      if [[ $canon_full == /usr/lib/* || $canon_full == /usr/bin/* || $canon_full == /usr/sbin/* ]] \
+        && dpkg -S "${canon_full#/usr}" >/dev/null 2>&1; then
+        return 1
+      fi
     fi
   fi
 
@@ -7253,6 +7290,13 @@ uninstall_legacy_index() {
     local vendor_u1 vendor_u2
     vendor_u1=$(legacy_path "/lib/systemd/system/${u}")
     vendor_u2=$(legacy_path "/usr/lib/systemd/system/${u}")
+    # 许多第三方一键脚本 (如 233boy sing-box / xray 等) 会将非 dpkg 管理的 .service 直接写入 /lib/systemd/system/
+    if [[ -e $vendor_u1 || -L $vendor_u1 || -e $vendor_u2 || -L $vendor_u2 ]]; then
+      if ! legacy_unit_owned_by_dpkg "$u"; then
+        legacy_safe_remove "$vendor_u1" "$allow_legacy_ss" "$comp_id" || true
+        legacy_safe_remove "$vendor_u2" "$allow_legacy_ss" "$comp_id" || true
+      fi
+    fi
     if [[ -e $vendor_u1 || -L $vendor_u1 || -e $vendor_u2 || -L $vendor_u2 ]]; then
       echo -e "${RED}残留发行版/vendor systemd 单元未能自动移除: ${u}${RESET}" >&2
       had_err=1

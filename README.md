@@ -1,4 +1,4 @@
-# ss-rust.sh (v2.4.1 Multi-Protocol Installer)
+# ss-rust.sh (v2.4.2 Multi-Protocol Installer)
 
 Production-oriented one-click installer and lifecycle manager for **6 isolated, coexisting proxy & VPN protocols** on Debian and Ubuntu (`x86_64` / `aarch64`), powered by musl / static binaries that work regardless of host `glibc` version (avoiding `GLIBC_2.38 not found` errors on Debian 12 and older systems).
 
